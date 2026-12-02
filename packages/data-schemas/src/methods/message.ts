@@ -24,6 +24,7 @@ import { SERVER_AUTHORED_MESSAGE_FILTER } from '~/utils/authored';
 import { createCheckpointWriter } from './checkpointPublication';
 import { sharedFileIds, getMessagesUpToTarget } from './share';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { splitProviderItems } from '~/utils/providerItems';
 import { holdFiles, holdRows, holdScope } from './fileHolds';
 import { createConversationRetention } from './retention';
 import { hideTrashedMessageFiles } from './messageFiles';
@@ -1375,6 +1376,8 @@ export function createMessageMethods(
         user: userId,
         messageId: params.newMessageId || params.messageId,
       };
+      /** Written only from the provider items `saveMessage` splits off a response's content. */
+      delete update.providerItems;
       delete update.artifactRevisions;
       delete update.checkpointReservation;
       delete update.snapshotOwner;
@@ -1394,6 +1397,13 @@ export function createMessageMethods(
       }
       delete update.isTemporary;
       delete update.expiredAt;
+      const split = splitProviderItems(update.content);
+      if (split != null) {
+        update.content = split.content;
+        if (params.isCreatedByUser !== true && Object.keys(split.providerItems).length > 0) {
+          update.providerItems = split.providerItems;
+        }
+      }
       let retentionOnInsert: { expiredAt: Date; isTemporary: false } | undefined;
 
       const forcedTemporary = isForcedTemporaryRetention(interfaceConfig?.retentionMode);
@@ -1716,6 +1726,7 @@ export function createMessageMethods(
       );
       const bulkOps = messages.map((message) => {
         const normalizedMessage = sanitizeMessageUpdate(message);
+        delete normalizedMessage.providerItems;
         delete normalizedMessage.snapshotOwner;
         delete normalizedMessage.privateText;
         delete normalizedMessage.privacyRevision;
@@ -2880,6 +2891,7 @@ export function createMessageMethods(
   ) {
     try {
       const { messageId, ...update } = message;
+      delete update.providerItems;
       delete update.checkpointReservation;
       delete update.snapshotOwner;
       delete update.privateText;
