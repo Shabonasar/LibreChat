@@ -165,7 +165,7 @@ import { createSafeUser, createSafeAgent } from '~/utils/env';
 import { shareDeferredDefinitions } from '~/agents/deferral';
 import { buildToolApprovalHooks } from '~/agents/hitl/hooks';
 import { getAgentCheckpointer } from '~/agents/checkpointer';
-import { callsAnthropicMessagesApi, replaysSignedReasoning } from './reasoningReplay';
+import { getReasoningReplayTarget } from './reasoningReplay';
 import { getPluginHookSource } from '~/agents/hooks/source';
 import { getOpenAIConfig } from '~/endpoints/openai/config';
 import { createStepBudgetHook } from '~/agents/stepBudget';
@@ -175,6 +175,7 @@ import { limitToolSurfaceForModel } from '~/tools/clamp';
 import { buildLangfuseConfig } from '~/langfuse/config';
 import { getCustomEndpointConfig } from '~/app/config';
 import { isStableContextEnabled } from './promptCache';
+import { getToolDispatch } from './turnContext/tools';
 import { applyTestRunHook } from '~/agents/testHook';
 import { frameDynamicInstructions } from './tail';
 import { isUserProvided } from '~/utils/common';
@@ -2936,13 +2937,8 @@ export async function createRun({
     let toolDefinitions = (loaded ? loaded.toolDefinitions : agent.toolDefinitions) ?? [];
     let toolRegistry = loaded ? loaded.toolRegistry : agent.toolRegistry;
     /** With the dispatcher, found tools stay deferred and are called through it. */
-    const toolDispatch = !isSubagent && agent.toolDispatch === true;
-    const dispatchable = new Set(
-      toolDispatch
-        ? toolDefinitions.filter((def) => def.defer_loading === true).map((def) => def.name)
-        : [],
-    );
-    if (!toolDispatch && !isSubagent && discoveredTools.size > 0 && agent.toolRegistry) {
+    const toolDispatch = isSubagent ? undefined : getToolDispatch(agent);
+    if (toolDispatch == null && !isSubagent && discoveredTools.size > 0 && agent.toolRegistry) {
       overrideDeferLoadingForDiscoveredTools(agent.toolRegistry, discoveredTools);
 
       /** Add discovered tools' definitions so the LLM can see their schemas */
@@ -3069,8 +3065,7 @@ export async function createRun({
         }) || undefined,
       /** Signed reasoning is captured only for stored conversations, never for isolated subagents. */
       ...(!isSubagent &&
-        replaysSignedReasoning(appConfig, provider, selfModel) &&
-        (provider !== Providers.ANTHROPIC || callsAnthropicMessagesApi(llmConfig)) && {
+        getReasoningReplayTarget(appConfig, agent) != null && {
           providerReasoningReplay: true,
         }),
       name: agent.name ?? undefined,
@@ -3088,12 +3083,8 @@ export async function createRun({
       maxToolResultChars: agent.maxToolResultChars,
       initialSessions: buildAgentInitialToolSessions(agent, initialSessions),
       codeSessionKey: agent.codeSessionKey,
-      ...(toolDispatch && {
-        /** Only tools the turn context declared as deferred are reachable through the dispatcher. */
-        toolDispatch: {
-          canDispatch: (name: string) => dispatchable.has(name),
-        },
-      }),
+      /** Only tools the turn context declared as deferred are reachable through the dispatcher. */
+      ...(toolDispatch != null && { toolDispatch }),
     };
     if (runFilesActive && runFiles != null && (isSubagent || agent.subagents?.enabled === true)) {
       graphTools = [...(graphTools ?? []), ...createRunFileTools(runFiles, agent.id, signal)];
