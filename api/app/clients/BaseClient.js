@@ -25,6 +25,7 @@ const {
   withoutUnsentFiles,
   isModelBoundAttachmentFile,
   isToolOwnedAttachment,
+  partitionRequestAttachments,
   withBalanceReservations,
   findCheckpointSummaryPart,
   getSummaryPartText,
@@ -36,9 +37,7 @@ const {
   needsRetentionConversation,
   getConversationWriteContext,
   savePrivateTextMessage,
-  getTurnUserMessageCreatedAt,
-  getTurnContextUpdates,
-  isStableContextEnabled,
+  getTurnSaveMetadata,
   storePendingContextAnchor,
   stampPrivateTextMessage,
   deferPrivateTextStart,
@@ -49,6 +48,8 @@ const {
   skillMessageFields,
   isTemporaryTurn,
   loadHistoryRows,
+  indexHistoryRows,
+  selectReusedUserMessage,
   stampMessageTrigger,
 } = require('@librechat/api');
 const {
@@ -466,8 +467,17 @@ class BaseClient {
     let responseMessageId =
       opts.responseMessageId ?? opts.preallocatedResponseMessageId ?? crypto.randomUUID();
     let head = isEdited ? responseMessageId : parentMessageId;
-    this.currentMessages = (await this.loadHistory(conversationId, head)) ?? [];
+    const reusedUserMessage = selectReusedUserMessage(
+      this.options?.req?.config,
+      user,
+      userMessageId,
+      overrideUserMessageId,
+      opts,
+      this.skipSaveUserMessage,
+    );
+    this.currentMessages = (await this.loadHistory(conversationId, head, reusedUserMessage)) ?? [];
     this.conversationId = conversationId;
+    this.reusedUserMessage = reusedUserMessage;
 
     if (isEdited && !isContinued) {
       responseMessageId = opts.preallocatedResponseMessageId ?? crypto.randomUUID();
@@ -489,6 +499,7 @@ class BaseClient {
       head,
       saveOptions,
       userMessageId,
+      reusedUserMessage,
       requestConvoId,
       conversationId,
       parentMessageId,
@@ -496,13 +507,14 @@ class BaseClient {
     };
   }
 
-  createUserMessage({ messageId, parentMessageId, conversationId, text }) {
+  createUserMessage({ messageId, parentMessageId, conversationId, text, createdAt }) {
     return stampMessageTrigger(this.options?.req, {
       messageId,
       parentMessageId,
       conversationId,
       sender: 'User',
       text,
+      ...(createdAt != null && { createdAt }),
       isCreatedByUser: true,
       ...(this.options?.req?._agentEventTriggerProjection != null && {
         subagentTriggerProjection: this.options.req._agentEventTriggerProjection,
@@ -553,7 +565,14 @@ class BaseClient {
    * already in history, or (for a compaction) the branch's leaf.
    * @returns {TMessage}
    */
-  resolveStartUserMessage({ opts, message, userMessageId, parentMessageId, conversationId }) {
+  resolveStartUserMessage({
+    opts,
+    message,
+    userMessageId,
+    parentMessageId,
+    conversationId,
+    reusedUserMessage,
+  }) {
     if (opts.isCompaction) {
       return this.getCompactionAnchor(parentMessageId);
     }
@@ -565,6 +584,7 @@ class BaseClient {
       parentMessageId,
       conversationId,
       text: message,
+      createdAt: reusedUserMessage?.createdAt,
     });
   }
 
@@ -574,6 +594,7 @@ class BaseClient {
       head,
       saveOptions,
       userMessageId,
+      reusedUserMessage,
       requestConvoId,
       conversationId,
       parentMessageId,
@@ -587,6 +608,7 @@ class BaseClient {
         opts,
         message,
         userMessageId,
+        reusedUserMessage,
         parentMessageId,
         conversationId,
       }),
@@ -1239,24 +1261,16 @@ class BaseClient {
     return responseMessage;
   }
 
-  async loadHistory(conversationId, parentMessageId = null) {
+  async loadHistory(conversationId, parentMessageId = null, reusedUserMessage) {
     logger.debug('[BaseClient] Loading history:', { conversationId, parentMessageId });
 
-    /** No message has the root sentinel as its id, so the chain walk from it is empty. */
-    if (parentMessageId === Constants.NO_PARENT) {
-      return [];
-    }
-
-    const stableContextFields = isStableContextEnabled(this.options?.req?.config)
-      ? ' +contextUpdates +contextAnchor'
-      : '';
     const messages = await loadHistoryRows({
-      getMessages: (filter, select) =>
-        db.getMessages(filter, `${select}${stableContextFields} +providerItems`),
+      getMessages: db.getMessages,
       user: this.user,
       conversationId,
       parentMessageId,
       request: this.options?.req,
+      reusedUserMessage,
     });
     /** A client that reads beyond the walk below (which stops at a checkpoint
      *  summary) receives every row of the branch here, back to its root; the rest keep nothing. */
@@ -1275,6 +1289,7 @@ class BaseClient {
       messages,
       parentMessageId,
       mapMethod,
+      reusedUserMessage,
     });
     if (this.shouldSummarize) {
       for (let i = _messages.length - 1; i >= 0; i--) {
@@ -1346,10 +1361,6 @@ class BaseClient {
       req.resolvedConversation = await db.getConvo(req.user.id, message.conversationId);
     }
     const reqCtx = getConversationWriteContext(req);
-    const createdAtOnInsert =
-      message.isCreatedByUser === true ? getTurnUserMessageCreatedAt(req) : undefined;
-    const contextUpdates =
-      message.isCreatedByUser === true ? getTurnContextUpdates(req, message.messageId) : undefined;
     const savedMessage = await savePrivateTextMessage(
       db.saveMessage,
       req,
@@ -1361,11 +1372,11 @@ class BaseClient {
         user,
         ...(hasAddedConvo && { addedConvo: true }),
       },
-      {
-        context: 'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage',
-        ...(createdAtOnInsert && { createdAtOnInsert }),
-        ...(contextUpdates && { contextUpdates }),
-      },
+      getTurnSaveMetadata(
+        req,
+        'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage',
+        message,
+      ),
     );
 
     /** Only a reply that is actually in the message history may light an indicator: a write
@@ -1419,25 +1430,14 @@ class BaseClient {
     if (initialized) {
       this.fetchedConvo = true;
     }
-    await this.savePendingContextAnchor(user);
-
-    return { message: savedMessage, conversation };
-  }
-
-  /**
-   * Stores the context anchor this turn opened a segment with, once the conversation (or the
-   * summary message) it belongs to exists. Kept pending, and retried on the next save, while not.
-   * @param {string | null} user
-   */
-  async savePendingContextAnchor(user) {
-    const stored = await storePendingContextAnchor({
+    /** The anchor this turn opened a segment with stays pending until its conversation exists. */
+    this.pendingContextAnchor = await storePendingContextAnchor({
       pending: this.pendingContextAnchor,
       userId: this.options?.req?.user?.id ?? user,
       db,
     });
-    if (stored) {
-      this.pendingContextAnchor = undefined;
-    }
+
+    return { message: savedMessage, conversation };
   }
 
   /**
@@ -1498,6 +1498,7 @@ class BaseClient {
     mapMethod = null,
     mapCondition = null,
     summary = false,
+    reusedUserMessage,
   }) {
     if (!messages || messages.length === 0) {
       return [];
@@ -1506,13 +1507,7 @@ class BaseClient {
     const orderedMessages = [];
     let currentMessageId = parentMessageId;
     const visitedMessageIds = new Set();
-    const messagesById = new Map();
-    for (const msg of messages) {
-      const messageId = msg.messageId ?? msg.id;
-      if (!messagesById.has(messageId)) {
-        messagesById.set(messageId, msg);
-      }
-    }
+    const messagesById = indexHistoryRows(messages, reusedUserMessage);
 
     while (currentMessageId) {
       if (visitedMessageIds.has(currentMessageId)) {
@@ -1941,14 +1936,14 @@ class BaseClient {
     const attachmentsProcessed =
       this.options.attachments && !(this.options.attachments instanceof Promise);
     if (attachmentsProcessed) {
-      /* Only files this request submits move to the current message. A tool file the
-       * turn refreshes (code environment) keeps its context in the message that carries
-       * it; moving it would rewrite the history in front of the new turn. */
-      const submittedFileIds = new Set(
-        (this.options.req?.body?.files ?? []).map((file) => file?.file_id),
+      /* A file the code environment primes again keeps its context in the message that carries
+       * it; only files this request names move to the current message. */
+      const { named } = partitionRequestAttachments(
+        this.options.attachments,
+        this.options.currentRequestAttachments,
       );
-      for (const attachment of this.options.attachments) {
-        if (attachment?.file_id && submittedFileIds.has(attachment.file_id)) {
+      for (const attachment of named) {
+        if (attachment?.file_id) {
           contextSeen.add(attachment.file_id);
         }
       }
