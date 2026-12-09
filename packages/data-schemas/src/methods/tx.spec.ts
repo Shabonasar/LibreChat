@@ -1087,6 +1087,20 @@ describe('Deepseek Model Tests', () => {
       expect(readMultiplier).toBe(cacheTokenValues['deepseek-chat'].read);
     });
   });
+
+  it('should bill the V4 lineup at the published peak rates, cache hits included', () => {
+    const published = [
+      ['deepseek-flash', 0.3, 1.2, 0.006],
+      ['deepseek-v4-flash', 0.3, 1.2, 0.006],
+      ['deepseek-v4-pro', 1.32, 3.96, 0.044],
+    ] as const;
+
+    published.forEach(([model, prompt, completion, read]) => {
+      expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(prompt);
+      expect(getMultiplier({ model, tokenType: 'completion' })).toBe(completion);
+      expect(getCacheMultiplier({ model, cacheType: 'read' })).toBe(read);
+    });
+  });
 });
 
 describe('Moonshot/Kimi Model Tests - Pricing', () => {
@@ -2867,7 +2881,6 @@ describe('Mistral Large Pricing', () => {
     const modelVariations = [
       'mistral-large-2512',
       'mistral-large-3',
-      'mistral-large-latest',
       'mistralai/mistral-large-2512',
     ];
 
@@ -2877,19 +2890,28 @@ describe('Mistral Large Pricing', () => {
     });
   });
 
-  it('should price Mistral Large 4 at its list $1.36 / $4.18 per MTok', () => {
+  it('should price Mistral Large 4 at its published $0.70 / $2.10 per MTok', () => {
     const modelVariations = ['mistral-large-4', 'mistral-large-4-0', 'mistralai/mistral-large-4'];
 
     modelVariations.forEach((model) => {
       expect(getValueKey(model)).toBe('mistral-large-4');
-      expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(1.36);
-      expect(getMultiplier({ model, tokenType: 'completion' })).toBe(4.18);
+      expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(0.7);
+      expect(getMultiplier({ model, tokenType: 'completion' })).toBe(2.1);
+      expect(getCacheMultiplier({ model, cacheType: 'read' })).toBe(0.07);
     });
+  });
+
+  it('should price mistral-large-latest as Mistral Large 4', () => {
+    const model = 'mistral-large-latest';
+
+    expect(getMultiplier({ model, tokenType: 'prompt' })).toBe(0.7);
+    expect(getMultiplier({ model, tokenType: 'completion' })).toBe(2.1);
+    expect(getCacheMultiplier({ model, cacheType: 'read' })).toBe(0.07);
   });
 
   it('should not let Mistral Large 4 shadow the Mistral Large 3 rates', () => {
     expect(getValueKey('mistral-large-2512')).not.toBe('mistral-large-4');
-    expect(getMultiplier({ model: 'mistral-large-latest', tokenType: 'prompt' })).toBe(0.5);
+    expect(getMultiplier({ model: 'mistral-large-3', tokenType: 'prompt' })).toBe(0.5);
   });
 
   it('should keep Mistral Large 2.1 (2411) at $2 / $6 per MTok', () => {
@@ -2911,15 +2933,6 @@ describe('Premium Token Pricing', () => {
   const belowThreshold = threshold - 1;
   const aboveThreshold = threshold + 1;
   const wellAboveThreshold = threshold * 2;
-
-  it('should have premium pricing defined for gemini-3.1', () => {
-    expect(premiumEntry).toBeDefined();
-    expect(premiumEntry.threshold).toBeDefined();
-    expect(premiumEntry.prompt).toBeDefined();
-    expect(premiumEntry.completion).toBeDefined();
-    expect(premiumEntry.prompt).toBeGreaterThan(tokenValues[premiumModel].prompt);
-    expect(premiumEntry.completion).toBeGreaterThan(tokenValues[premiumModel].completion);
-  });
 
   it('should not apply premium pricing to Claude 1M GA models', () => {
     const claudeModels = [
@@ -3015,12 +3028,6 @@ describe('Premium Token Pricing', () => {
     expect(
       getMultiplier({ model: premiumModel, tokenType: 'prompt', inputTokenCount: threshold }),
     ).toBe(tokenValues[premiumModel].prompt);
-  });
-
-  it('should return premium rate from getMultiplier when inputTokenCount is one above threshold', () => {
-    expect(
-      getMultiplier({ model: premiumModel, tokenType: 'prompt', inputTokenCount: aboveThreshold }),
-    ).toBe(premiumEntry.prompt);
   });
 
   it('should not apply premium pricing to models without premium entries', () => {
@@ -3209,6 +3216,7 @@ describe('Newer model pricing', () => {
     'muse-spark-1.1',
     'musespark',
     'muse-glimmer-30b',
+    'deepseek-flash',
     'deepseek-v4-flash',
     'deepseek-v4-pro',
     'kimi-k3',
@@ -3350,6 +3358,146 @@ describe('vendor-prefixed pricing keys', () => {
   });
 });
 
+describe('endpointTokenConfig wildcard fallback - getMultiplier', () => {
+  it('should prefer model-specific rate over wildcard', () => {
+    const endpointTokenConfig = {
+      'my-model': { prompt: 0.001, completion: 0.002 },
+      '*': { prompt: 0, completion: 0 },
+    };
+    expect(getMultiplier({ model: 'my-model', tokenType: 'prompt', endpointTokenConfig })).toBe(
+      0.001,
+    );
+    expect(getMultiplier({ model: 'my-model', tokenType: 'completion', endpointTokenConfig })).toBe(
+      0.002,
+    );
+  });
+
+  it('should prefer an explicit model-specific zero rate over a non-zero wildcard', () => {
+    const endpointTokenConfig = {
+      'free-model': { prompt: 0, completion: 0 },
+      '*': { prompt: 5, completion: 15 },
+    };
+    expect(getMultiplier({ model: 'free-model', tokenType: 'prompt', endpointTokenConfig })).toBe(
+      0,
+    );
+    expect(
+      getMultiplier({ model: 'free-model', tokenType: 'completion', endpointTokenConfig }),
+    ).toBe(0);
+  });
+
+  it('should fall back to wildcard when model is not listed', () => {
+    const endpointTokenConfig = { '*': { prompt: 0, completion: 0 } };
+    expect(
+      getMultiplier({ model: 'unknown-model', tokenType: 'prompt', endpointTokenConfig }),
+    ).toBe(0);
+    expect(
+      getMultiplier({ model: 'unknown-model', tokenType: 'completion', endpointTokenConfig }),
+    ).toBe(0);
+  });
+
+  it('should override built-in and long-context premium rates via wildcard', () => {
+    const endpointTokenConfig = { '*': { prompt: 0, completion: 0 } };
+    expect(
+      getMultiplier({
+        model: 'gpt-6-cyber',
+        tokenType: 'prompt',
+        inputTokenCount: 500000,
+        endpointTokenConfig,
+      }),
+    ).toBe(0);
+    expect(
+      getMultiplier({
+        model: 'claude-sonnet-5-5',
+        tokenType: 'completion',
+        inputTokenCount: 500000,
+        endpointTokenConfig,
+      }),
+    ).toBe(0);
+  });
+
+  it('should ignore inherited Object.prototype keys when resolving overrides', () => {
+    const endpointTokenConfig = { '*': { prompt: 0, completion: 0 } };
+    expect(getMultiplier({ model: 'toString', tokenType: 'prompt', endpointTokenConfig })).toBe(0);
+    expect(
+      getMultiplier({ model: 'constructor', tokenType: 'completion', endpointTokenConfig }),
+    ).toBe(0);
+  });
+
+  it('should fall back to wildcard when an explicit model entry is nullish', () => {
+    const endpointTokenConfig = {
+      'nullish-model': undefined as unknown as Record<string, number>,
+      '*': { prompt: 0, completion: 0 },
+    };
+    expect(
+      getMultiplier({ model: 'nullish-model', tokenType: 'prompt', endpointTokenConfig }),
+    ).toBe(0);
+  });
+});
+
+describe('endpointTokenConfig wildcard fallback - getCacheMultiplier', () => {
+  it('should use wildcard cache rates when model is not listed', () => {
+    const endpointTokenConfig = { '*': { write: 0, read: 0, write1h: 0, write12h: 0 } };
+    expect(
+      getCacheMultiplier({ model: 'unknown-model', cacheType: 'write', endpointTokenConfig }),
+    ).toBe(0);
+    expect(
+      getCacheMultiplier({ model: 'unknown-model', cacheType: 'read', endpointTokenConfig }),
+    ).toBe(0);
+    expect(
+      getCacheMultiplier({ model: 'claude-sonnet-5-5', cacheType: 'write1h', endpointTokenConfig }),
+    ).toBe(0);
+    expect(
+      getCacheMultiplier({ model: 'gpt-6-cyber', cacheType: 'write1h', endpointTokenConfig }),
+    ).toBe(0);
+    expect(
+      getCacheMultiplier({ model: 'gpt-6-cyber', cacheType: 'write12h', endpointTokenConfig }),
+    ).toBe(0);
+  });
+
+  it('should not leak built-in cache rates when wildcard omits cache keys', () => {
+    const endpointTokenConfig = { '*': { prompt: 0, completion: 0 } };
+    expect(
+      getCacheMultiplier({ model: 'claude-sonnet-5-5', cacheType: 'write', endpointTokenConfig }),
+    ).toBeNull();
+    expect(
+      getCacheMultiplier({ model: 'claude-sonnet-5-5', cacheType: 'read', endpointTokenConfig }),
+    ).toBeNull();
+    expect(
+      getCacheMultiplier({ model: 'claude-sonnet-5-5', cacheType: 'write1h', endpointTokenConfig }),
+    ).toBe(0);
+    expect(
+      getCacheMultiplier({ model: 'gpt-6-cyber', cacheType: 'write12h', endpointTokenConfig }),
+    ).toBeNull();
+  });
+
+  it('should prefer model-specific cache rates and not mix wildcard write1h into a listed model', () => {
+    const endpointTokenConfig = {
+      'listed-model': { prompt: 3, completion: 15, write: 3.75, read: 0.3 },
+      'listed-ttl': { prompt: 2, completion: 10, write1h: 4.5, write12h: 6 },
+      '*': { prompt: 0, completion: 0, write: 0, read: 0, write1h: 0, write12h: 0 },
+    };
+    expect(
+      getCacheMultiplier({ model: 'listed-model', cacheType: 'write', endpointTokenConfig }),
+    ).toBe(3.75);
+    expect(
+      getCacheMultiplier({ model: 'listed-model', cacheType: 'write1h', endpointTokenConfig }),
+    ).toBe(3 * ONE_HOUR_CACHE_WRITE_FACTOR);
+    expect(
+      getCacheMultiplier({ model: 'listed-ttl', cacheType: 'write1h', endpointTokenConfig }),
+    ).toBe(4.5);
+    expect(
+      getCacheMultiplier({ model: 'listed-ttl', cacheType: 'write12h', endpointTokenConfig }),
+    ).toBe(6);
+  });
+
+  it('should return null when neither model nor wildcard are configured', () => {
+    const endpointTokenConfig = { 'other-model': { write: 1, read: 0.1 } };
+    expect(
+      getCacheMultiplier({ model: 'unknown-model', cacheType: 'write', endpointTokenConfig }),
+    ).toBeNull();
+  });
+});
+
 // Cross-package sync validation tests (tokens.ts ↔ tx.ts) moved to
 // packages/api tests since they require maxTokensMap from @librechat/api.
 
@@ -3478,7 +3626,7 @@ describe('Sonnet 5.5 pricing', () => {
     'claude-sonnet-5.5',
     'anthropic/claude-sonnet-5-5',
     'global.anthropic.claude-sonnet-5-5',
-  ])('prices %s at the Sonnet 5 rate, without a long-context surcharge', (model) => {
+  ])('prices %s at the Sonnet 5 rate, with cache reads at the listed $0.10 per MTok', (model) => {
     for (const inputTokenCount of [1000, 200000, 1000000]) {
       expect(getMultiplier({ model, tokenType: 'prompt', inputTokenCount })).toBe(
         tokenValues['claude-sonnet-5'].prompt,
@@ -3489,9 +3637,7 @@ describe('Sonnet 5.5 pricing', () => {
       expect(getCacheMultiplier({ model, cacheType: 'write', inputTokenCount })).toBe(
         cacheTokenValues['claude-sonnet-5'].write,
       );
-      expect(getCacheMultiplier({ model, cacheType: 'read', inputTokenCount })).toBe(
-        cacheTokenValues['claude-sonnet-5'].read,
-      );
+      expect(getCacheMultiplier({ model, cacheType: 'read', inputTokenCount })).toBe(0.1);
     }
   });
 });

@@ -1,18 +1,18 @@
 const axios = require('axios');
-const { logger } = require('@librechat/data-schemas');
 const {
   genAzureEndpoint,
   logAxiosError,
+  addConfiguredHeaders,
   applyAxiosProxyConfig,
   resolveConfigSecret,
   applySSRFSafeAgentIfDirect,
-  pipeSegment,
   abortOnClose,
   pipeToResponse,
   streamSpeech,
-  resolveHeaders,
+  streamSpeechChunks,
   capSpeechInput,
   createSpeechBudget,
+  getSpeechChunkChars,
 } = require('@librechat/api');
 const {
   TTSProviders,
@@ -21,9 +21,6 @@ const {
 } = require('librechat-data-provider');
 const { getRandomVoiceId, createChunkProcessor, splitTextIntoChunks } = require('./streamAudio');
 const { getAppConfig } = require('~/server/services/Config');
-
-/** Read aloud sends sentence-sized requests, so the first audio does not wait for the whole text. */
-const SPEECH_CHUNK_CHARS = 300;
 
 /**
  * Service class for handling Text-to-Speech (TTS) operations.
@@ -288,13 +285,13 @@ class TTSService {
 
     const [url, data, headers] = strategy.call(this, ttsSchema, input, voice, stream);
 
-    Object.assign(
-      headers,
-      resolveHeaders({ headers: ttsSchema?.headers, user, stripUnresolved: true }),
-    );
     [data, headers].forEach(this.removeUndefined.bind(this));
 
-    const options = { headers, responseType: stream ? 'stream' : 'arraybuffer', ...requestOptions };
+    const options = {
+      headers: addConfiguredHeaders(headers, ttsSchema.headers, user),
+      responseType: stream ? 'stream' : 'arraybuffer',
+      ...requestOptions,
+    };
 
     applyAxiosProxyConfig(options, url);
     applySSRFSafeAgentIfDirect(options, url, allowedAddresses);
@@ -333,10 +330,12 @@ class TTSService {
       const provider = this.getProvider(appConfig);
       const ttsSchema = appConfig?.speech?.tts?.[provider];
       const allowedAddresses = appConfig?.speech?.tts?.allowedAddresses;
+      const chunkChars = getSpeechChunkChars(appConfig?.speech?.tts);
       const voice = await this.getVoice(ttsSchema, requestVoice);
-      const nextBudget = createSpeechBudget(appConfig, abortOnClose(res));
+      const signal = abortOnClose(res);
+      const nextBudget = createSpeechBudget(appConfig, signal);
 
-      if (text.length < SPEECH_CHUNK_CHARS) {
+      if (text.length < chunkChars) {
         const response = await this.ttsRequest(
           provider,
           ttsSchema,
@@ -350,53 +349,23 @@ class TTSService {
         return;
       }
 
-      const textChunks = splitTextIntoChunks(text, SPEECH_CHUNK_CHARS);
+      const textChunks = splitTextIntoChunks(text, chunkChars);
 
-      /** Chunks synthesized ahead of the one being written, so playback does not wait between them. */
-      const SPEECH_PREFETCH_CHUNKS = 4;
-      const requestChunk = ({ text: input }) => {
-        const request = this.ttsRequest(
-          provider,
-          ttsSchema,
-          { voice, input, stream: true, user: req.user },
-          allowedAddresses,
-          nextBudget(),
-        );
-        request.catch(() => {}); // surfaces when this chunk's turn comes
-        return request;
-      };
-      const pending = textChunks.slice(0, SPEECH_PREFETCH_CHUNKS).map(requestChunk);
-
-      for (const [index, chunk] of textChunks.entries()) {
-        try {
-          const ahead = textChunks[index + SPEECH_PREFETCH_CHUNKS];
-          if (ahead) {
-            pending.push(requestChunk(ahead));
-          }
-          const response = await pending[index];
-
-          logger.debug(`[textToSpeech] user: ${req?.user?.id} | writing audio stream`);
-          await pipeSegment(response.data, res, { end: chunk.isFinished });
-
-          if (chunk.isFinished) {
-            break;
-          }
-        } catch (innerError) {
-          logAxiosError({
-            message: `[TTS] Error processing manual update for chunk: ${chunk?.text?.substring(0, 50)}...`,
-            error: innerError,
-          });
-          if (!res.headersSent) {
-            return res.status(500).end();
-          }
-          res.destroy();
-          return;
-        }
-      }
-
-      if (!res.headersSent) {
-        res.end();
-      }
+      await streamSpeechChunks({
+        res,
+        signal,
+        chunks: textChunks,
+        userId: req?.user?.id,
+        prefetchChunks: appConfig?.speech?.tts?.prefetchChunks,
+        synthesize: (chunkText, chunkSignal) =>
+          this.ttsRequest(
+            provider,
+            ttsSchema,
+            { voice, input: chunkText, stream: true, user: req.user },
+            allowedAddresses,
+            nextBudget(chunkSignal),
+          ).then((response) => response.data),
+      });
     } catch (error) {
       logAxiosError({ message: '[TTS] Error creating the audio stream:', error });
       if (!res.headersSent) {

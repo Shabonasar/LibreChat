@@ -234,8 +234,11 @@ export const tokenValues: Record<string, { prompt: number; completion: number }>
     'deepseek-reasoner': { prompt: 0.28, completion: 0.42 },
     'deepseek-r1': { prompt: 0.4, completion: 2.0 },
     'deepseek-v3': { prompt: 0.2, completion: 0.8 },
-    'deepseek-v4-flash': { prompt: 0.14, completion: 0.28 },
-    'deepseek-v4-pro': { prompt: 0.435, completion: 0.87 },
+    /* Peak rates: the table has no time-of-day dimension, and DeepSeek bills half of
+       these off-peak. `deepseek-v4-flash` is a retired alias billed at the Flash price. */
+    'deepseek-flash': { prompt: 0.3, completion: 1.2 },
+    'deepseek-v4-flash': { prompt: 0.3, completion: 1.2 },
+    'deepseek-v4-pro': { prompt: 1.32, completion: 3.96 },
     'gemma-2': { prompt: 0.01, completion: 0.03 },
     'gemma-3': { prompt: 0.02, completion: 0.04 },
     'gemma-3-27b': { prompt: 0.09, completion: 0.16 },
@@ -306,7 +309,9 @@ export const tokenValues: Record<string, { prompt: number; completion: number }>
     'mistral-large-2411': { prompt: 2.0, completion: 6.0 },
     'mistral-large-2512': { prompt: 0.5, completion: 1.5 },
     'mistral-large-3': { prompt: 0.5, completion: 1.5 },
-    'mistral-large-4': { prompt: 1.36, completion: 4.18 },
+    'mistral-large-4': { prompt: 0.7, completion: 2.1 },
+    /* Mistral's `-latest` alias tracks the newest Large, which is now Large 4. */
+    'mistral-large-latest': { prompt: 0.7, completion: 2.1 },
     'mixtral-8x22b': { prompt: 0.65, completion: 0.65 },
     kimi: { prompt: 0.6, completion: 2.5 },
     moonshot: { prompt: 2.0, completion: 5.0 },
@@ -408,8 +413,9 @@ export const cacheTokenValues: Record<string, CacheRates> = {
   'claude-sonnet-4-5': { write: 3.75, read: 0.3 },
   'claude-sonnet-4-6': { write: 3.75, read: 0.3 },
   'claude-sonnet-5': { write: 2.5, read: 0.2 },
-  'claude-sonnet-5-5': { write: 2.5, read: 0.2 },
-  'claude-sonnet-5.5': { write: 2.5, read: 0.2 },
+  // Sonnet 5.5 cache reads are 0.05x base input ($0.10 per MTok), half the Sonnet 5 rate.
+  'claude-sonnet-5-5': { write: 2.5, read: 0.1 },
+  'claude-sonnet-5.5': { write: 2.5, read: 0.1 },
   'claude-opus-4': { write: 18.75, read: 1.5 },
   'claude-opus-4-5': { write: 6.25, read: 0.5 },
   'claude-opus-4-6': { write: 6.25, read: 0.5 },
@@ -465,6 +471,11 @@ export const cacheTokenValues: Record<string, CacheRates> = {
   deepseek: { write: 0.28, read: 0.028 },
   'deepseek-chat': { write: 0.28, read: 0.028 },
   'deepseek-reasoner': { write: 0.28, read: 0.028 },
+  'deepseek-flash': { write: 0.3, read: 0.006 },
+  'deepseek-v4-flash': { write: 0.3, read: 0.006 },
+  'deepseek-v4-pro': { write: 1.32, read: 0.044 },
+  'mistral-large-4': { write: 0.7, read: 0.07 },
+  'mistral-large-latest': { write: 0.7, read: 0.07 },
   kimi: { write: 0.6, read: 0.15 },
   'kimi-k2': { write: 0.6, read: 0.15 },
   'kimi-k2.5': { write: 0.6, read: 0.1 },
@@ -560,6 +571,28 @@ type CacheType = 'write' | 'read' | 'write1h' | 'write12h';
 
 /** Anthropic bills 1-hour cache writes at 2x the input rate on every model and tier */
 export const ONE_HOUR_CACHE_WRITE_FACTOR = 2;
+
+/**
+ * Resolves a model's override entry from `endpointTokenConfig`, falling back
+ * to the wildcard (`'*'`) entry when the model is not explicitly listed.
+ */
+export function getEndpointTokenConfigEntry<T extends Record<string, number>>(
+  endpointTokenConfig?: Record<string, T>,
+  model?: string,
+): T | undefined {
+  if (!endpointTokenConfig || !model) {
+    return undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(endpointTokenConfig, model)) {
+    const exact = endpointTokenConfig[model];
+    if (exact != null) {
+      return exact;
+    }
+  }
+  return Object.prototype.hasOwnProperty.call(endpointTokenConfig, '*')
+    ? endpointTokenConfig['*']
+    : undefined;
+}
 
 export function createTxMethods(
   _mongoose: typeof import('mongoose'),
@@ -702,14 +735,13 @@ export function createTxMethods(
     inputTokenCount?: number;
     endpointTokenConfig?: Record<string, Record<string, number>>;
   }): number {
-    if (endpointTokenConfig && model) {
-      const modelConfig = endpointTokenConfig[model];
-      /** A partial override only prices the models it lists; others fall
-       *  through to the standard tables so billing matches the advertised
-       *  token config instead of charging defaultRate */
-      if (modelConfig) {
-        return modelConfig[tokenType as string] ?? defaultRate;
-      }
+    const modelConfig = getEndpointTokenConfigEntry(endpointTokenConfig, model);
+    /** A partial override only prices the models it lists; a wildcard (`*`)
+     *  supplies fallback rates for unlisted models. Otherwise fall through
+     *  to the standard tables so billing matches the advertised token config
+     *  instead of charging defaultRate. */
+    if (modelConfig) {
+      return modelConfig[tokenType as string] ?? defaultRate;
     }
 
     if (valueKey && tokenType) {
@@ -778,7 +810,7 @@ export function createTxMethods(
     inputTokenCount?: number | null;
   }): number | null {
     if (cacheType === 'write12h') {
-      const override = model ? endpointTokenConfig?.[model] : undefined;
+      const override = getEndpointTokenConfigEntry(endpointTokenConfig, model);
       if (override != null) return override.write12h ?? null;
       const key = valueKey ?? (model ? getValueKey(model, endpoint) : undefined);
       if (
@@ -791,9 +823,9 @@ export function createTxMethods(
     }
 
     if (cacheType === 'write1h') {
-      const override = model ? endpointTokenConfig?.[model]?.write1h : undefined;
-      if (override != null) {
-        return override;
+      const override = getEndpointTokenConfigEntry(endpointTokenConfig, model);
+      if (override?.write1h != null) {
+        return override.write1h;
       }
       if ((valueKey ?? (model ? getValueKey(model, endpoint) : undefined)) === 'gpt-6-cyber') {
         return null;
@@ -809,13 +841,11 @@ export function createTxMethods(
       return promptRate * ONE_HOUR_CACHE_WRITE_FACTOR;
     }
 
-    if (endpointTokenConfig && model) {
-      const modelConfig = endpointTokenConfig[model];
-      /** Models absent from a partial override fall through to standard
-       *  cache rates rather than reporting no cache pricing */
-      if (modelConfig) {
-        return modelConfig[cacheType as string] ?? null;
-      }
+    const modelConfig = getEndpointTokenConfigEntry(endpointTokenConfig, model);
+    /** Models absent from a partial override fall through to standard cache
+     *  rates unless a wildcard (`*`) supplies fallback rates. */
+    if (modelConfig) {
+      return modelConfig[cacheType as string] ?? null;
     }
 
     if (valueKey && cacheType) {

@@ -1,21 +1,20 @@
 import { createHash } from 'node:crypto';
-import { canonicalJson } from './canonical';
 import { isMemoryAgentEnabled } from '@librechat/data-schemas';
-import { EModelEndpoint, replaceSpecialVars } from 'librechat-data-provider';
-import type { ContextAgent } from '../systemParts';
-import { AGENT_TEMPORAL_INSTRUCTIONS_KEY, hasConversationDateContext } from '../contextUpdates';
-import { agentHasInlineMemoryTools, formatMemoryContext, memoryInstructions } from '../memory';
+import type { IContextEntry } from '@librechat/data-schemas';
+import type { AgentContentInput } from '~/protection/adapters/submissions';
 import type { LiveToolGroups, ToolPlanAgent } from './tools';
+import type { ContextAgent } from '../systemParts';
+import { agentHasInlineMemoryTools, formatMemoryContext } from '../memory';
+import { applyMemoryDiff, diffMemory, renderMemoryUpdate } from './memory';
+import { QUEUED_CODE_FILES_CONTEXT_KEY } from '~/files/code/queued';
+import { AGENT_TEMPORAL_INSTRUCTIONS_KEY } from '../contextUpdates';
+import { TOOL_GROUP_PREFIX, renderToolGroupUpdate } from './tools';
 import { generateArtifactsPrompt } from '~/prompts';
-import { toolGroupSource } from './tools';
-
-type Instant = string | number | Date;
+import { ContextPartKeys } from '../systemParts';
+import { canonicalJson } from './canonical';
 
 /** One source state; `value` null means the source is switched off. */
-export interface ContextEntry {
-  key: string;
-  value: string | null;
-}
+export type ContextEntry = IContextEntry;
 
 export interface TurnContextAgent extends ContextAgent, ToolPlanAgent {
   id?: string;
@@ -23,7 +22,7 @@ export interface TurnContextAgent extends ContextAgent, ToolPlanAgent {
   endpoint?: string | null;
   model?: string | null;
   model_parameters?: { model?: unknown; promptCache?: unknown } | null;
-  artifacts?: unknown;
+  artifacts?: string;
   /** Provider tools (plain objects) and tool instances. */
   tools?: unknown[];
   memoryToolsRegistered?: boolean;
@@ -33,21 +32,14 @@ export interface TurnContextAgent extends ContextAgent, ToolPlanAgent {
   subagentAgentConfigs?: {
     values(): Iterable<{ id?: string; name?: string | null; description?: string | null }>;
   };
-  edges?: unknown;
+  edges?: AgentContentInput['edges'];
 }
 
 /** What the sources read, sampled once when the user sends the message. */
 export interface SendSnapshot {
   agent: TurnContextAgent;
-  turnStartedAt?: Instant | null;
-  timezone?: string;
-  /** Whether a system prompt of the run states the conversation date. */
-  dateContext: boolean;
-  messageTimestamps: boolean;
   /** Formatted memory the agent may see; undefined while memory is unavailable. */
   memory?: string;
-  /** Context retrieved for the text of the sent message (RAG). */
-  rag?: string;
   /** The agent's tool groups; undefined leaves its tools as loaded. */
   toolGroups?: LiveToolGroups;
 }
@@ -59,13 +51,13 @@ export interface SendSnapshot {
  * - `message`: describes only the message sent with it.
  *
  * `whenOff` decides what switching a state source off does: `announce` says so,
- * `silent` stops updating, `withhold` keeps its text out of the whole request.
+ * `withhold` keeps its text out of the whole request.
  */
 export interface ContextSource {
   /** Exact key, or a prefix ending in `:` that owns every key starting with it. */
   key: string;
   kind: 'state' | 'message';
-  whenOff?: 'announce' | 'silent' | 'withhold';
+  whenOff?: 'announce' | 'withhold';
   /** Keys of a prefix source keep the order they are collected in instead of name order. */
   keepOrder?: boolean;
   /**
@@ -101,41 +93,26 @@ export interface ContextSource {
 
 /** The request fields a send-time snapshot reads. */
 export interface SnapshotRequest {
-  turnStartedAt?: number;
-  body?: { timezone?: string } | null;
-  config?: {
-    endpoints?: { [EModelEndpoint.agents]?: { promptMessageTimestamps?: boolean } };
-    memory?: Parameters<typeof isMemoryAgentEnabled>[0];
-  } | null;
+  config?: { memory?: Parameters<typeof isMemoryAgentEnabled>[0] } | null;
 }
 
 /**
  * Samples the primary agent's sources when the user sends a message.
- * @param agents - every agent of the run: any of them stating the date tracks it
  * @param memories - the primary agent's formatted memories; undefined while unavailable
  */
 export function createSendSnapshot({
   agent,
-  agents,
   req,
   memories,
-  rag,
   toolGroups,
 }: {
   agent: TurnContextAgent;
-  agents: Iterable<{ dynamicToolContextMap?: Record<string, unknown> } | null | undefined>;
   req: SnapshotRequest;
   memories?: { withKeys?: string; withoutKeys?: string } | null;
-  rag?: string | null;
   toolGroups?: LiveToolGroups;
 }): SendSnapshot {
   return {
     agent,
-    turnStartedAt: req.turnStartedAt,
-    timezone: req.body?.timezone,
-    dateContext: hasConversationDateContext(agents),
-    messageTimestamps:
-      req.config?.endpoints?.[EModelEndpoint.agents]?.promptMessageTimestamps === true,
     memory:
       memories != null
         ? formatMemoryContext(
@@ -146,39 +123,22 @@ export function createSendSnapshot({
             },
           )
         : undefined,
-    rag: rag ?? undefined,
     toolGroups,
   };
 }
 
-/** The system prompt part keys of the sources the anchor renders, and the message sources. */
-export const ContextSourceKeys = {
-  memoryGuard: 'memory_guard',
-  artifacts: 'artifacts',
-  skills: 'skills',
-  project: 'project',
-  runtimePrefix: 'runtime:',
-  date: 'date',
-  messageTime: 'message_time',
-  memory: 'memory',
-  rag: 'rag',
-  queuedCodeFiles: 'queued_code_files',
-  /** What the provider bills as one prompt prefix: model, agent setup, provider tools. */
-  segmentPrefix: 'segment:',
-} as const;
+/** Key prefix of the source of what the provider bills as one prompt prefix: model, agent setup, provider tools. */
+export const SEGMENT_KEY_PREFIX = 'segment:';
 
 /** System prompt parts the anchor owns for an agent whose context is ledgered. */
 export const LEDGER_PART_KEYS: readonly string[] = [
-  ContextSourceKeys.memoryGuard,
-  ContextSourceKeys.artifacts,
-  ContextSourceKeys.skills,
-  ContextSourceKeys.project,
-  ContextSourceKeys.memory,
-  ContextSourceKeys.rag,
+  ContextPartKeys.memoryGuard,
+  ContextPartKeys.artifacts,
+  ContextPartKeys.skills,
+  ContextPartKeys.project,
+  ContextPartKeys.memory,
+  ContextPartKeys.rag,
 ];
-
-const formatDate = (now: Instant, timezone?: string) =>
-  replaceSpecialVars({ text: '{{current_date}}', now, timezone });
 
 function contributedPart(key: string) {
   return ({ agent }: SendSnapshot): Array<[string, string]> => {
@@ -200,124 +160,7 @@ function describeText(label: (key: string) => string) {
   };
 }
 
-const runtimeName = (key: string) => key.slice(ContextSourceKeys.runtimePrefix.length);
-
-/** One entry of the formatted memory text, without its list number. */
-interface MemoryEntry {
-  /** The memory key when the text carries one, else the entry text itself. */
-  id: string;
-  text: string;
-}
-
-interface MemoryDiff {
-  added: string[];
-  changed: string[];
-  removed: string[];
-}
-
-const MEMORY_HEADING = '# Existing memory about the user:\n';
-const MEMORY_ENTRY_START = /\n\n(?=\d+\. \[)/;
-const NUMBERED_ENTRY = /^\d+\. \[/;
-const MEMORY_KEY = /\["key": "((?:[^"\\]|\\.)*)"\]/;
-
-const memoryEntry = (text: string): MemoryEntry => ({
-  id: MEMORY_KEY.exec(text)?.[1] ?? text,
-  text,
-});
-
-function parseMemoryEntries(formatted: string | null): MemoryEntry[] {
-  if (formatted == null) {
-    return [];
-  }
-  const start = formatted.indexOf(MEMORY_HEADING);
-  const body =
-    start >= 0
-      ? formatted.slice(start + MEMORY_HEADING.length)
-      : formatted.replace(memoryInstructions, '');
-  /** Memory is a numbered list; any other text counts a line as an entry. */
-  const chunks = NUMBERED_ENTRY.test(body) ? body.split(MEMORY_ENTRY_START) : body.split('\n');
-  return chunks
-    .map((entry) => entry.replace(/^\d+\. /, '').trim())
-    .filter(Boolean)
-    .map(memoryEntry);
-}
-
-function diffMemory(previous: string | null, live: string | null): string | null | undefined {
-  if (live == null) {
-    return null;
-  }
-  const before = new Map(parseMemoryEntries(previous).map(({ id, text }) => [id, text]));
-  const now = parseMemoryEntries(live);
-  const diff: MemoryDiff = { added: [], changed: [], removed: [] };
-  for (const { id, text } of now) {
-    if (!before.has(id)) {
-      diff.added.push(text);
-    } else if (before.get(id) !== text) {
-      diff.changed.push(text);
-    }
-  }
-  const liveIds = new Set(now.map(({ id }) => id));
-  for (const [id, text] of before) {
-    if (!liveIds.has(id)) {
-      diff.removed.push(text);
-    }
-  }
-  const unchanged = diff.added.length + diff.changed.length + diff.removed.length === 0;
-  return previous != null && unchanged ? undefined : JSON.stringify(diff);
-}
-
-function readMemoryDiff(stored: string): MemoryDiff {
-  const strings = (value: unknown): string[] =>
-    Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-  try {
-    const parsed = JSON.parse(stored) as Partial<Record<keyof MemoryDiff, unknown>>;
-    return {
-      added: strings(parsed.added),
-      changed: strings(parsed.changed),
-      removed: strings(parsed.removed),
-    };
-  } catch {
-    return { added: [], changed: [], removed: [] };
-  }
-}
-
-function applyMemoryDiff(previous: string | null, stored: string): string {
-  const { added, changed, removed } = readMemoryDiff(stored);
-  const entries = parseMemoryEntries(previous).filter(({ text }) => !removed.includes(text));
-  for (const text of changed) {
-    const entry = memoryEntry(text);
-    const index = entries.findIndex(({ id }) => id === entry.id);
-    if (index < 0) {
-      entries.push(entry);
-    } else {
-      entries[index] = entry;
-    }
-  }
-  entries.push(...added.map(memoryEntry));
-  const list = entries.map(({ text }) => text).join('\n\n');
-  return list ? `${memoryInstructions}\n\n${MEMORY_HEADING}${list}` : memoryInstructions;
-}
-
-function renderMemoryUpdate(_key: string, value: string | null, previous: string | null): string {
-  if (value == null) {
-    return 'Memory about the user no longer applies.';
-  }
-  if (previous == null) {
-    return `Memory about the user:\n${applyMemoryDiff(null, value)}`;
-  }
-  const { added, changed, removed } = readMemoryDiff(value);
-  const sections: Array<[string, string[]]> = [
-    ['Added', added],
-    ['Changed', changed],
-    ['Removed', removed],
-  ];
-  return [
-    'Memory about the user changed:',
-    ...sections
-      .filter(([, entries]) => entries.length > 0)
-      .map(([title, entries]) => `${title}:\n${entries.join('\n\n')}`),
-  ].join('\n');
-}
+const runtimeName = (key: string) => key.slice(ContextPartKeys.runtimePrefix.length);
 
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 
@@ -333,7 +176,7 @@ const isProviderTool = (tool: unknown) =>
  * provider tools, which the dispatcher cannot reach.
  */
 function collectSegmentProfile({ agent }: SendSnapshot): Array<[string, string]> {
-  const key = (name: string) => `${ContextSourceKeys.segmentPrefix}${name}`;
+  const key = (name: string) => `${SEGMENT_KEY_PREFIX}${name}`;
   const entries: Array<[string, string]> = [
     [
       key('agent'),
@@ -361,50 +204,67 @@ function collectSegmentProfile({ agent }: SendSnapshot): Array<[string, string]>
   return entries;
 }
 
+/**
+ * Tool groups as a ledger source. The anchor binds a group's tools from its
+ * stored schemas; a group added later is announced and reached through the
+ * dispatcher, and one switched off stays bound but refuses calls. A schema that
+ * changes server-side is announced with the new schema when the user next sends
+ * a message; `tools` itself changes only with the next anchor.
+ */
+const toolGroupSource: ContextSource = {
+  key: TOOL_GROUP_PREFIX,
+  kind: 'state',
+  keepOrder: true,
+  collect: ({ toolGroups }) =>
+    [...(toolGroups?.groups ?? [])].map(([key, { value }]): [string, string] => [key, value]),
+  renderAnchor: () => '',
+  renderUpdate: renderToolGroupUpdate,
+};
+
 /** Registry order is the order of lines in an update and of parts in a new anchor. */
 const SOURCES: ContextSource[] = [
   toolGroupSource,
   {
-    key: ContextSourceKeys.memoryGuard,
+    key: ContextPartKeys.memoryGuard,
     kind: 'state',
-    collect: contributedPart(ContextSourceKeys.memoryGuard),
+    collect: contributedPart(ContextPartKeys.memoryGuard),
     renderAnchor: identity,
     renderUpdate: describeText(() => 'Memory tool guidance'),
   },
   {
-    key: ContextSourceKeys.artifacts,
+    key: ContextPartKeys.artifacts,
     kind: 'state',
     /** Stored as the mode: the prompt is long and fully determined by it. */
     collect: ({ agent }) =>
-      agent.contextParts?.[ContextSourceKeys.artifacts] && typeof agent.artifacts === 'string'
-        ? [[ContextSourceKeys.artifacts, agent.artifacts]]
+      agent.contextParts?.[ContextPartKeys.artifacts] && typeof agent.artifacts === 'string'
+        ? [[ContextPartKeys.artifacts, agent.artifacts]]
         : [],
     renderAnchor: (_key, mode, agent) =>
       generateArtifactsPrompt({ endpoint: agent.provider ?? '', artifacts: mode as never }) ?? '',
     renderUpdate: describeText(() => 'Artifacts instructions'),
   },
   {
-    key: ContextSourceKeys.skills,
+    key: ContextPartKeys.skills,
     kind: 'state',
-    collect: contributedPart(ContextSourceKeys.skills),
+    collect: contributedPart(ContextPartKeys.skills),
     renderAnchor: identity,
     renderUpdate: describeText(() => 'Skills catalog'),
   },
   {
-    key: ContextSourceKeys.project,
+    key: ContextPartKeys.project,
     kind: 'state',
-    collect: contributedPart(ContextSourceKeys.project),
+    collect: contributedPart(ContextPartKeys.project),
     renderAnchor: identity,
     renderUpdate: describeText(() => 'Project guidance'),
   },
   {
-    key: ContextSourceKeys.runtimePrefix,
+    key: ContextPartKeys.runtimePrefix,
     kind: 'state',
     collect: ({ agent }) =>
       Object.entries(agent.dynamicToolContextMap ?? {}).flatMap(
         ([name, text]): Array<[string, string]> =>
-          typeof text === 'string' && text !== '' && name !== ContextSourceKeys.queuedCodeFiles
-            ? [[`${ContextSourceKeys.runtimePrefix}${name}`, text]]
+          typeof text === 'string' && text !== '' && name !== QUEUED_CODE_FILES_CONTEXT_KEY
+            ? [[`${ContextPartKeys.runtimePrefix}${name}`, text]]
             : [],
       ),
     renderAnchor: identity,
@@ -415,38 +275,11 @@ const SOURCES: ContextSource[] = [
     ),
   },
   {
-    key: ContextSourceKeys.date,
-    kind: 'state',
-    whenOff: 'silent',
-    collect: ({ dateContext, turnStartedAt, timezone }) =>
-      dateContext && turnStartedAt != null
-        ? [[ContextSourceKeys.date, formatDate(turnStartedAt, timezone)]]
-        : [],
-    /** Dates the segment: the runtime context states when the conversation started, not today. */
-    renderAnchor: (_key, value) => `Current date: ${value}`,
-    renderUpdate: (_key, value, previous) =>
-      previous == null ? `Current date: ${value}` : `Current date changed to: ${value}`,
-  },
-  {
-    key: ContextSourceKeys.messageTime,
-    kind: 'message',
-    collect: ({ messageTimestamps, turnStartedAt, timezone }) =>
-      messageTimestamps && turnStartedAt != null
-        ? [
-            [
-              ContextSourceKeys.messageTime,
-              replaceSpecialVars({ text: '{{current_datetime}}', now: turnStartedAt, timezone }),
-            ],
-          ]
-        : [],
-    renderUpdate: (_key, value) => `Message sent: ${value}`,
-  },
-  {
-    key: ContextSourceKeys.memory,
+    key: ContextPartKeys.memory,
     kind: 'state',
     /** Memory the user switched off reaches the model nowhere, not even from earlier turns. */
     whenOff: 'withhold',
-    collect: ({ memory }) => (memory ? [[ContextSourceKeys.memory, memory]] : []),
+    collect: ({ memory }) => (memory ? [[ContextPartKeys.memory, memory]] : []),
     renderAnchor: identity,
     /** An update stores which entries were added, changed or removed, not the whole memory. */
     diff: diffMemory,
@@ -458,24 +291,23 @@ const SOURCES: ContextSource[] = [
      * Stored with its message and replayed, like the file context bound to the message that
      * carried the files: retrieval cannot be repeated byte for byte on a later turn.
      */
-    key: ContextSourceKeys.rag,
+    key: ContextPartKeys.rag,
     kind: 'message',
-    collect: ({ rag }) => (rag?.trim() ? [[ContextSourceKeys.rag, rag.trim()]] : []),
+    /** Retrieval finishes after the history pass; the plan adds it (`setRetrievedContext`). */
+    collect: () => [],
     renderUpdate: (_key, value) => value ?? '',
   },
   {
-    key: ContextSourceKeys.queuedCodeFiles,
+    key: QUEUED_CODE_FILES_CONTEXT_KEY,
     kind: 'message',
     collect: ({ agent }) => {
-      const text = agent.dynamicToolContextMap?.[ContextSourceKeys.queuedCodeFiles];
-      return typeof text === 'string' && text !== ''
-        ? [[ContextSourceKeys.queuedCodeFiles, text]]
-        : [];
+      const text = agent.dynamicToolContextMap?.[QUEUED_CODE_FILES_CONTEXT_KEY];
+      return typeof text === 'string' && text !== '' ? [[QUEUED_CODE_FILES_CONTEXT_KEY, text]] : [];
     },
     renderUpdate: (_key, value) => value ?? '',
   },
   {
-    key: ContextSourceKeys.segmentPrefix,
+    key: SEGMENT_KEY_PREFIX,
     kind: 'state',
     keepOrder: true,
     resets: true,

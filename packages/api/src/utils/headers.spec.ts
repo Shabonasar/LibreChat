@@ -1,6 +1,7 @@
 import type { RunLLMConfig } from '~/types';
 import {
   mergeHeaders,
+  addConfiguredHeaders,
   mergeGoogleHeaders,
   mediaTypeEssence,
   resolveModelHeaders,
@@ -103,6 +104,35 @@ describe('mergeHeaders', () => {
       { 'Anthropic-Beta': 'managed-beta' },
     );
     expect(merged).toEqual({ 'Anthropic-Beta': 'custom-beta,managed-beta' });
+  });
+});
+
+describe('addConfiguredHeaders', () => {
+  const user = { id: 'u1', email: 'user@example.com' };
+  const providerHeaders = { Authorization: 'Bearer key', 'Content-Type': 'application/json' };
+
+  it('returns the provider headers unchanged when none are configured', () => {
+    expect(addConfiguredHeaders(providerHeaders, undefined, user)).toBe(providerHeaders);
+  });
+
+  it('adds configured headers with user placeholders resolved', () => {
+    expect(
+      addConfiguredHeaders(providerHeaders, { 'x-end-user': '{{LIBRECHAT_USER_EMAIL}}' }, user),
+    ).toEqual({ ...providerHeaders, 'x-end-user': 'user@example.com' });
+  });
+
+  it('keeps the provider API key over a configured header of the same name', () => {
+    expect(
+      addConfiguredHeaders(providerHeaders, { authorization: 'Bearer config-key' }, user),
+    ).toEqual(providerHeaders);
+  });
+
+  it('forwards no placeholder the user cannot resolve', () => {
+    expect(
+      addConfiguredHeaders({}, { 'x-end-user': '{{LIBRECHAT_USER_EMAIL}}' }, { id: 'u1' }),
+    ).toEqual({
+      'x-end-user': '',
+    });
   });
 });
 
@@ -224,6 +254,25 @@ describe('resolveConfigHeaders', () => {
       'X-Canonical-Tenant-ID': 'request-tenant',
     });
   });
+
+  it.each(['tenant$$one', 'A$&B', 'x$`y', "x$'y", '$1'])(
+    'keeps literal dollar sequences in the model tenant %j',
+    (tenantId) => {
+      const llmConfig = {
+        configuration: {
+          defaultHeaders: {
+            'X-Tenant-ID': 'pre-{{LIBRECHAT_USER_TENANT_ID}}-{{LIBRECHAT_USER_TENANTID}}-post',
+          },
+        },
+      } as unknown as RunLLMConfig;
+
+      resolveConfigHeaders({ llmConfig, user, tenantId, body });
+
+      expect(llmConfig.configuration?.defaultHeaders).toEqual({
+        'X-Tenant-ID': `pre-${tenantId}-${tenantId}-post`,
+      });
+    },
+  );
 
   it('blanks model tenant placeholders when the run has no tenant', () => {
     const llmConfig = {

@@ -1,35 +1,47 @@
-import { coveredByCompaction, isAssistantsEndpoint } from 'librechat-data-provider';
 import {
   Constants,
   backgroundResultMetadata,
   HITL_MESSAGE_FILTER_FIELDS,
+  coveredByCompaction,
+  isRetiredEndpoint,
   isForcedTemporaryRetention,
   RetentionMode,
 } from 'librechat-data-provider';
 import type { ClientSession, DeleteResult, FilterQuery, Model, Types, UpdateQuery } from 'mongoose';
 import type { UserSubmittedMessageFieldPath } from 'librechat-data-provider';
 import type { SearchParams } from 'meilisearch';
+import type {
+  PlaygroundHistory,
+  PublicationRead,
+  PublicationView,
+  RowWitness,
+} from './playgroundHistory';
 import type { AppConfig, IContextEntry, IConversation, IMessage } from '~/types';
 import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
 import type { ISubagentContentChunk } from '~/models/subagentContent';
 import type { CheckpointReservation } from './checkpointPublication';
+import type { FixedScheduleWrites } from './fixedSchedule';
 import type { FileReferences } from './fileReferences';
 import { createChatExpirationDate, createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { activeExpirationFilter, createFallbackRetentionDate } from '~/utils/retention';
+import { createGenerationFenceStorage, getGenerationWrites } from './generationFence';
+import { splitProviderItems, deleteProviderItemsFields } from '~/utils/providerItems';
+import { FixedScheduleConflict, noFixedScheduleHold } from './fixedSchedule';
 import { fitBoundAppSnapshots, hasBoundAppSnapshots } from './appSnapshots';
 import { clearDeletionJournal, deletionJournal } from './deletionJournal';
+import { applySharedParents, retainSharedParents } from './shareParents';
 import { prepareSubagentContentDeletion } from './subagentContent';
 import { withoutMeiliIndexing } from '~/models/plugins/mongoMeili';
 import { SERVER_AUTHORED_MESSAGE_FILTER } from '~/utils/authored';
 import { createCheckpointWriter } from './checkpointPublication';
 import { sharedFileIds, getMessagesUpToTarget } from './share';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
-import { splitProviderItems } from '~/utils/providerItems';
 import { holdFiles, holdRows, holdScope } from './fileHolds';
 import { createConversationRetention } from './retention';
 import { hideTrashedMessageFiles } from './messageFiles';
 import { CLIENT_MESSAGE_SELECT } from './messageSelect';
 import { tenantStorage } from '~/config/tenantContext';
+import { fixedScheduleClaim } from './fixedSchedule';
 import { referencedFileIds } from './fileReferences';
 import { createAclEntryMethods } from './aclEntry';
 import { historyLeaseKey } from '~/utils/lease';
@@ -37,6 +49,7 @@ import logger from '~/config/winston';
 
 /** Simple UUID v4 regex to replace zod validation */
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HISTORY_BATCH_SIZE = 10_000;
 const MAX_STORED_USER_SUBMITTED_PATHS = 256;
 const MAX_NORMALIZED_USER_SUBMITTED_PATHS = MAX_STORED_USER_SUBMITTED_PATHS + 1;
 const MAX_STORED_USER_SUBMITTED_FIELD_PATHS = MAX_NORMALIZED_USER_SUBMITTED_PATHS;
@@ -302,7 +315,18 @@ function sanitizeMessageUpdate(update: Record<string, unknown>): Record<string, 
   return Object.fromEntries(
     Object.entries(update).filter(
       ([key, value]) =>
-        value !== undefined && !['_id', 'tenantId', '__v', 'checkpointReservation'].includes(key),
+        value !== undefined &&
+        ![
+          '_id',
+          'tenantId',
+          '__v',
+          'checkpointReservation',
+          'generationWriteEpoch',
+          'playgroundEdge',
+          'playgroundSequence',
+          'playgroundTurn',
+          'playgroundOrigin',
+        ].includes(key),
     ),
   );
 }
@@ -389,8 +413,10 @@ async function findOneAndMergeMessageProvenance(
       update: Record<string, unknown>,
     ) => Promise<Record<string, unknown>>;
     timestamps?: boolean;
+    materializing?: boolean;
     privateMessagePaths?: string;
     onWrite?: (inserted: boolean, id: unknown) => void;
+    claimWrite?: () => Promise<void>;
   },
 ) {
   const safeUpdate = sanitizeMessageUpdate(update);
@@ -450,6 +476,7 @@ async function findOneAndMergeMessageProvenance(
       : { ...safeUpdate, ...provenance };
 
     try {
+      if (options.claimWrite) await options.claimWrite();
       const message = await Message.findOneAndUpdate(
         filter,
         {
@@ -476,7 +503,10 @@ async function findOneAndMergeMessageProvenance(
         {
           upsert: options.upsert && current == null,
           new: true,
-          timestamps: getSaveTimestamps(options.timestamps, options.createdAtOnInsert),
+          timestamps: options.materializing
+            ? { createdAt: false }
+            : getSaveTimestamps(options.timestamps, options.createdAtOnInsert),
+          overwriteImmutable: options.materializing,
           session: options.session,
         },
       );
@@ -575,7 +605,28 @@ const SERVER_AUTHORED_SAMPLED_RESPONSE = {
 
 export { CLIENT_MESSAGE_SELECT } from './messageSelect';
 
-interface MessageQueryOptions {
+const privateMarkers = ['playgroundEdge', 'playgroundTurn', 'playgroundSequence'] as const;
+
+function markerProjection(select: string | undefined, witness?: RowWitness) {
+  if (!witness) return select;
+  const tokens = (select ?? '').split(/\s+/).filter(Boolean);
+  return [
+    ...tokens.filter(
+      (token) =>
+        !privateMarkers.some((key) => token === key || token === '+' + key || token === '-' + key),
+    ),
+    ...privateMarkers.map((key) => '+' + key),
+  ].join(' ');
+}
+
+function observe(row: Partial<IMessage>, witness: RowWitness) {
+  witness.observed = true;
+  witness.pending ||= !!(row.playgroundEdge || row.playgroundTurn);
+  witness.sequence = Math.max(witness.sequence, row.playgroundSequence ?? 0);
+  for (const key of privateMarkers) delete row[key];
+}
+
+interface MessageQueryOptions extends PublicationRead {
   limit?: number;
   sort?: Record<string, 1 | -1> | false;
 }
@@ -599,6 +650,7 @@ export interface BackgroundToolResultRecord {
 
 export type BackgroundToolResultClaim =
   | { status: 'not_found' | 'not_ready' }
+  | { status: 'settling'; until: Date }
   | { status: 'outcome_unknown'; toolName: string }
   | {
       status: 'claimed';
@@ -951,6 +1003,7 @@ export interface MessageMethods {
     limit?: number;
     /** Includes JSON escaping, delimiters, and empty result fields. */
     maxMetadataChars?: number;
+    settle?: { now: number; until: number; parentCompletedAt?: number };
   }): Promise<BackgroundToolResultClaim>;
   confirmBackgroundToolResultClaim(params: {
     userId: string;
@@ -976,7 +1029,7 @@ export interface MessageMethods {
   updateMessage(
     userId: string,
     message: Partial<IMessage> & { newMessageId?: string },
-    metadata?: { context?: string },
+    metadata?: { context?: string; editPublishedTurn?: boolean },
   ): Promise<Partial<IMessage>>;
   claimSubagentTaskResult(params: {
     userId: string;
@@ -1023,10 +1076,14 @@ export interface MessageMethods {
     from?: Date;
     to?: Date;
   }): Promise<Pick<IMessage, 'text' | 'content'> | null>;
-  getBranchLinks(params: { user: string; conversationId: string }): Promise<BranchLinkRow[]>;
+  getBranchLinks(
+    params: { user: string; conversationId: string },
+    options?: PublicationRead,
+  ): Promise<BranchLinkRow[]>;
   getMessagesByCursor(
     filter: FilterQuery<IMessage>,
     options?: {
+      ownership?: Promise<PublicationView | null>;
       sortField?: string;
       sortOrder?: 1 | -1;
       limit?: number;
@@ -1166,7 +1223,9 @@ type SteplessToolCallFallback = {
   hasResultClaim: boolean;
 };
 
-export interface MessageDependencies {
+export interface MessageDependencies extends FixedScheduleWrites {
+  readPlaygroundHistory?: PlaygroundHistory['read'];
+  readPlaygroundMessage?: PlaygroundHistory['readMessage'];
   /** Private data-schemas port: only canonical turn saves participate in this transaction. */
   saveSession?: ClientSession;
   /** Read from deployment config, never from a message/request or a principal override. */
@@ -1186,7 +1245,7 @@ export function createMessageMethods(
       .join(' ');
   }
 
-  const { stampForcedRetention } = createConversationRetention(mongoose, deps.saveSession);
+  const { stampForcedRetention } = createConversationRetention(mongoose, deps.saveSession, deps);
 
   async function prepareAppUpdate(
     update: Record<string, unknown>,
@@ -1241,7 +1300,9 @@ export function createMessageMethods(
       createdAtOnInsert?: Date;
       unsetPrivateText?: boolean;
       timestamps?: boolean;
+      materializing?: boolean;
       onWrite?: (inserted: boolean, id: unknown) => void;
+      claimWrite?: () => Promise<void>;
     },
   ): Promise<IMessage | null> {
     const Message = mongoose.models.Message as Model<IMessage>;
@@ -1264,6 +1325,7 @@ export function createMessageMethods(
       try {
         // Preserve the single-write common path. If an App row is excluded, its existing
         // unique (messageId, user, tenantId) index rejects the upsert; budget that row below.
+        if (options.claimWrite) await options.claimWrite();
         const fast = await Message.findOneAndUpdate(
           { ...identity, ...NO_BOUND_APPS },
           buildMessageSaveUpdate(update, {
@@ -1276,7 +1338,10 @@ export function createMessageMethods(
           {
             upsert: options.upsert,
             new: true,
-            timestamps: getSaveTimestamps(options.timestamps, options.createdAtOnInsert),
+            timestamps: options.materializing
+              ? { createdAt: false }
+              : getSaveTimestamps(options.timestamps, options.createdAtOnInsert),
+            overwriteImmutable: options.materializing,
             includeResultMetadata: true,
             session: deps.saveSession,
           },
@@ -1299,12 +1364,18 @@ export function createMessageMethods(
   }
 
   /** A late writer may have already chosen a parent while the provider was generating. */
-  async function reconcileSaved(message: IMessage | null | undefined) {
+  async function reconcileSaved(message: IMessage | null | undefined, epoch?: number) {
     if (!message) return message;
     const { user, conversationId, messageId } = message;
     const journal = deletionJournal(mongoose, { user, conversationId });
     const Message = mongoose.models.Message as Model<IMessage>;
-    const scope = { _id: message._id, user, conversationId, messageId };
+    const scope = {
+      _id: message._id,
+      user,
+      conversationId,
+      messageId,
+      ...(epoch != null && { generationWriteEpoch: epoch }),
+    };
     let current: IMessage | null = message;
     while (current) {
       const parentMessageId = current.parentMessageId;
@@ -1348,6 +1419,7 @@ export function createMessageMethods(
     metadata?: MessageSaveMetadata,
     reservation?: CheckpointReservation,
   ) {
+    const claim = fixedScheduleClaim(deps);
     if (!userId) {
       throw new Error('User not authenticated');
     }
@@ -1369,6 +1441,19 @@ export function createMessageMethods(
       return null;
     }
 
+    const fence = getGenerationWrites();
+    const messageId = params.newMessageId ?? params.messageId;
+    let target: string | undefined;
+    if (fence && fence.user === userId && fence.conversationId === conversationId) {
+      if (!messageId) throw new Error('Missing fenced generation message identity');
+      target =
+        (await createGenerationFenceStorage(mongoose).reserveMessage(
+          fence,
+          fence.epoch,
+          messageId,
+        )) ?? undefined;
+      if (target == null || (reservation && reservation.id.toHexString() !== target)) return null;
+    }
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
       const update: Record<string, unknown> = {
@@ -1377,9 +1462,13 @@ export function createMessageMethods(
         messageId: params.newMessageId || params.messageId,
       };
       /** Written only from the provider items `saveMessage` splits off a response's content. */
-      delete update.providerItems;
+      deleteProviderItemsFields(update);
       delete update.artifactRevisions;
       delete update.checkpointReservation;
+      delete update.playgroundEdge;
+      delete update.playgroundSequence;
+      delete update.playgroundTurn;
+      delete update.playgroundOrigin;
       delete update.snapshotOwner;
       delete update.privateText;
       delete update.privacyRevision;
@@ -1400,8 +1489,12 @@ export function createMessageMethods(
       const split = splitProviderItems(update.content);
       if (split != null) {
         update.content = split.content;
-        if (params.isCreatedByUser !== true && split.providerItems != null) {
-          update.providerItems = split.providerItems;
+        if (params.isCreatedByUser !== true) {
+          /** Set per key: a resumed turn's content rebuilt from the stream log no longer carries
+           *  the items its paused save stored. */
+          for (const [key, items] of Object.entries(split.providerItems ?? {})) {
+            update[`providerItems.${key}`] = items;
+          }
         }
       }
       let retentionOnInsert: { expiredAt: Date; isTemporary: false } | undefined;
@@ -1517,13 +1610,27 @@ export function createMessageMethods(
         const version = snapshot === 'insert' ? 0 : snapshot.version + 1;
         update.snapshotOwner = { streamId: owner.streamId, createdAt: owner.createdAt, version };
       }
-      const identity: FilterQuery<IMessage> = reservation
-        ? {
-            _id: reservation.id,
+      let identity: FilterQuery<IMessage>;
+      if (target && fence) {
+        identity = {
+          _id: target,
+          generationWriteEpoch: fence.epoch,
+          ...(reservation && {
             'checkpointReservation.token': reservation.token,
             'checkpointReservation.until': { $gt: new Date() },
-          }
-        : { messageId: params.messageId, user: userId };
+          }),
+        };
+      } else if (reservation) {
+        identity = {
+          _id: reservation.id,
+          'checkpointReservation.token': reservation.token,
+          'checkpointReservation.until': { $gt: new Date() },
+        };
+      } else {
+        identity = { messageId: params.messageId, user: userId, ...(claim && { conversationId }) };
+      }
+      if (metadata?.artifactEdit) identity.playgroundTurn = null;
+      else identity.playgroundOrigin = { $ne: true };
       if (reservation?.fresh) {
         update.expiredAt ??= retentionOnInsert?.expiredAt ?? null;
         if (retentionOnInsert) update.isTemporary = false;
@@ -1537,7 +1644,20 @@ export function createMessageMethods(
         identity[path] = artifact.revision === 0 ? { $in: [null, 0] } : artifact.revision;
         update[path] = artifact.revision + 1;
       }
-      if (
+      const scope = { user: userId, conversationId };
+      const retention =
+        update.expiredAt instanceof Date ||
+        retentionOnInsert != null ||
+        interfaceConfig?.retentionMode === RetentionMode.ALL;
+      const claimWrite = claim && (() => claim(scope, { retention, session: deps.saveSession }));
+      if (target && (metadata?.insertOnly || snapshot === 'insert' || snapshot === 'promote')) {
+        const placeholder = `generation-reservation:${target}`;
+        if (snapshot === 'promote') {
+          identity.$or = [{ messageId: placeholder }, { unfinished: true }];
+        } else {
+          identity.messageId = placeholder;
+        }
+      } else if (
         !reservation?.fresh &&
         (metadata?.insertOnly || snapshot === 'insert' || snapshot === 'promote')
       ) {
@@ -1545,6 +1665,7 @@ export function createMessageMethods(
           throw new Error('A private message cannot use the ordinary insert-only writer.');
         }
         const now = new Date();
+        if (claimWrite) await claimWrite();
         const existingOrInserted = await Message.findOneAndUpdate(
           identity,
           {
@@ -1581,24 +1702,51 @@ export function createMessageMethods(
         identity.__v = snapshot.version;
         identity.unfinished = true;
       }
-      const message = await writeMessage(
-        identity,
-        { ...update, userSubmittedPaths, userSubmittedMessageFieldPaths },
-        {
-          upsert: !reservation && !snapshot && !artifact,
-          stampModelOutputOnInsert: !reservation && stampModelOutputOnInsert,
-          unsetContextMeta,
-          retentionOnInsert: reservation ? undefined : retentionOnInsert,
-          createdAtOnInsert,
-          unsetPrivateText:
-            metadata?.privateText == null && Object.prototype.hasOwnProperty.call(update, 'text'),
-        },
-      );
+      const fencedTarget = target && fence ? { generationWriteEpoch: fence.epoch } : {};
+      const write = (filter: FilterQuery<IMessage>, fresh = false) =>
+        writeMessage(
+          filter,
+          {
+            ...(fresh && {
+              createdAt: createdAtOnInsert ?? new Date(),
+              ...(stampModelOutputOnInsert && { isUserSubmitted: false }),
+              ...retentionOnInsert,
+            }),
+            ...update,
+            userSubmittedPaths,
+            userSubmittedMessageFieldPaths,
+          },
+          {
+            upsert: target == null && !reservation && !snapshot && !artifact,
+            materializing: fresh,
+            claimWrite,
+            stampModelOutputOnInsert: !target && !reservation && stampModelOutputOnInsert,
+            unsetContextMeta,
+            retentionOnInsert: target || reservation ? undefined : retentionOnInsert,
+            createdAtOnInsert: target ? undefined : createdAtOnInsert,
+            unsetPrivateText:
+              metadata?.privateText == null && Object.prototype.hasOwnProperty.call(update, 'text'),
+          },
+        );
 
-      if (message == null) {
-        return message;
+      let message: IMessage | null;
+      if (target && typeof snapshot !== 'object' && !artifact) {
+        const { $or: _snapshotAlternatives, ...freshIdentity } = identity;
+        message = await write(
+          { ...freshIdentity, messageId: `generation-reservation:${target}` },
+          true,
+        );
+        if (message == null && metadata?.insertOnly && !snapshot) {
+          message = await Message.findOne({ ...identity, messageId, user: userId });
+        } else if (message == null && !identity.messageId) {
+          message = await write({ ...identity, messageId, user: userId });
+        }
+      } else {
+        message = await write(identity);
       }
+      if (message == null) return message;
 
+      const fenceFilter = fencedTarget;
       if (metadata?.requireParent) {
         const scope = { user: userId, conversationId };
         let verified = false;
@@ -1610,7 +1758,13 @@ export function createMessageMethods(
           if (!verified) {
             // A retry or concurrent edit may already own a newer revision of this row.
             await Message.deleteOne(
-              { ...scope, _id: message._id, __v: message.get('__v'), updatedAt: message.updatedAt },
+              {
+                ...scope,
+                _id: message._id,
+                ...fenceFilter,
+                __v: message.get('__v'),
+                updatedAt: message.updatedAt,
+              },
               { session: deps.saveSession },
             );
           }
@@ -1635,9 +1789,11 @@ export function createMessageMethods(
         message.expiredAt == null
       ) {
         const deadline = createChatExpirationDate(interfaceConfig, message.isTemporary === true);
+        if (claimWrite) await claimWrite();
         const result = await Message.updateOne(
           {
             _id: message._id,
+            ...fenceFilter,
             expiredAt: null,
             isTemporary: message.isTemporary === true ? true : { $ne: true },
           },
@@ -1656,16 +1812,17 @@ export function createMessageMethods(
           (message.isTemporary === false && message.$isDefault('isTemporary')))
       ) {
         await Message.updateOne(
-          { _id: message._id, isTemporary: { $ne: false } },
+          { _id: message._id, ...fenceFilter, isTemporary: { $ne: false } },
           { $set: { isTemporary: false } },
           { session: deps.saveSession },
         );
         message.isTemporary = false;
       }
 
-      return await reconcileSaved(message);
+      return await reconcileSaved(message, fencedTarget.generationWriteEpoch);
     } catch (err: unknown) {
-      if (reservation && isDuplicateKeyError(err)) return null;
+      if (err instanceof FixedScheduleConflict) throw err;
+      if ((reservation || target) && isDuplicateKeyError(err)) return null;
       if (reservation) throw err;
       if (metadata?.snapshot && isDuplicateKeyError(err) && !deps.saveSession) return null;
       if (
@@ -1689,12 +1846,14 @@ export function createMessageMethods(
             user: userId,
           });
 
-          if (existingMessage) {
+          if (existingMessage && (!claim || existingMessage.conversationId === conversationId)) {
+            if (claim) await claim({ user: userId, conversationId }, { session: deps.saveSession });
             return await reconcileSaved(existingMessage);
           }
 
           return undefined;
         } catch (findError) {
+          if (findError instanceof FixedScheduleConflict) throw findError;
           logger.warn(
             `Could not retrieve existing message with ID ${params.messageId}: ${(findError as Error).message}`,
           );
@@ -1714,19 +1873,31 @@ export function createMessageMethods(
     overrideTimestamp = false,
     provenance?: { privateTextTokens: ReadonlyMap<string, readonly string[]> },
   ) {
+    const claim = fixedScheduleClaim(deps);
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      await holdRows(
-        mongoose,
-        messages.map((message) => ({
-          user: message.user,
-          expiredAt: message.expiredAt,
-          ids: referencedFileIds(message as FileReferences),
-        })),
-      );
+      const scopes = claim
+        ? new Map<string, { user: string; conversationId: string; retention: boolean }>()
+        : undefined;
       const bulkOps = messages.map((message) => {
+        const { user, conversationId } = message;
+        if (scopes) {
+          if (
+            typeof user !== 'string' ||
+            !user ||
+            typeof conversationId !== 'string' ||
+            !conversationId
+          )
+            throw new FixedScheduleConflict();
+          const key = JSON.stringify([user, conversationId]);
+          const scope = scopes.get(key);
+          const retention = message.expiredAt != null || message.isTemporary === true;
+          if (scope) scope.retention ||= retention;
+          else scopes.set(key, { user, conversationId, retention });
+        }
         const normalizedMessage = sanitizeMessageUpdate(message);
-        delete normalizedMessage.providerItems;
+        delete normalizedMessage.playgroundOrigin;
+        deleteProviderItemsFields(normalizedMessage);
         delete normalizedMessage.snapshotOwner;
         delete normalizedMessage.privateText;
         delete normalizedMessage.privacyRevision;
@@ -1768,7 +1939,9 @@ export function createMessageMethods(
           updateOne: {
             filter: {
               messageId: message.messageId,
-              ...(message.user != null ? { user: message.user } : {}),
+              playgroundOrigin: { $ne: true },
+              ...(user != null ? { user } : {}),
+              ...(claim && { conversationId }),
             },
             update: {
               $set: normalizedMessage,
@@ -1784,6 +1957,20 @@ export function createMessageMethods(
           },
         };
       });
+      if (claim && scopes) {
+        // Admit the whole batch before any child write. One claim per destination, not per row.
+        for (const { user, conversationId, retention } of scopes.values()) {
+          await claim({ user, conversationId }, { retention });
+        }
+      }
+      await holdRows(
+        mongoose,
+        messages.map((message) => ({
+          user: message.user,
+          expiredAt: message.expiredAt,
+          ids: referencedFileIds(message as FileReferences),
+        })),
+      );
       // Keep no-App imports batched. The atomic predicate makes a race with App attachment
       // creation collide on the unique key, at which point only that row uses guarded admission.
       const guarded: typeof bulkOps = [];
@@ -1836,7 +2023,19 @@ export function createMessageMethods(
       }
       // Ordinary imports stay batched; exceptional App rows are admitted one at a time.
       for (const op of guarded) {
-        await writeMessage(op.updateOne.filter, op.updateOne.update.$set, {
+        const { filter, update } = op.updateOne;
+        const { user, conversationId } = filter;
+        await writeMessage(filter, update.$set, {
+          claimWrite:
+            claim && typeof user === 'string' && typeof conversationId === 'string'
+              ? () =>
+                  claim(
+                    { user, conversationId },
+                    {
+                      retention: update.$set.expiredAt != null || update.$set.isTemporary === true,
+                    },
+                  )
+              : undefined,
           upsert: true,
           unsetPrivateText: true,
           timestamps: !overrideTimestamp,
@@ -1978,6 +2177,7 @@ export function createMessageMethods(
     stepMatch: string | null | undefined,
     fallback?: SteplessToolCallFallback,
   ): Promise<{ matched: boolean; unfinished: boolean }> {
+    const claim = fixedScheduleClaim(deps);
     /** One source of truth for which content part this settle may touch:
      * `prefix: ''` yields the `$elemMatch` document filter, `prefix: 'part.'`
      * the arrayFilters element filter — the same predicate in one dialect,
@@ -2054,6 +2254,7 @@ export function createMessageMethods(
         ? { $unset: { 'content.$[part].tool_call.backgroundTask.completionWakeup': 1 } }
         : {}),
     };
+    const claimWrite = claim && (() => claim({ user: userId, conversationId }));
     const settleOptions = {
       new: true,
       projection: { unfinished: 1 },
@@ -2073,6 +2274,7 @@ export function createMessageMethods(
        * deliver the same result. A crash between the writes is healed by the
        * settle retry, whose claim write no-ops against its own stamp. */
       if (fallback == null && backgroundTask?.resultClaim != null) {
+        if (claimWrite) await claimWrite();
         await Message.updateOne(
           messageFilter,
           {
@@ -2088,6 +2290,7 @@ export function createMessageMethods(
         );
       }
       if (!mergingAttachments) {
+        if (claimWrite) await claimWrite();
         const fast = await Message.findOneAndUpdate(
           { ...messageFilter, ...NO_BOUND_APPS },
           settleUpdate,
@@ -2224,6 +2427,7 @@ export function createMessageMethods(
             await prepareAppUpdate({ attachments: merged, content: nextContent }, current)
           ).attachments as unknown[];
         }
+        if (claimWrite) await claimWrite();
         const result = await Message.findOneAndUpdate(
           {
             ...messageFilter,
@@ -2438,6 +2642,7 @@ export function createMessageMethods(
     allowUnfinished = false,
     limit = kind === 'wakeup' ? 8 : 1,
     maxMetadataChars,
+    settle,
   }: Parameters<
     MessageMethods['claimBackgroundToolResults']
   >[0]): Promise<BackgroundToolResultClaim> {
@@ -2556,6 +2761,14 @@ export function createMessageMethods(
       const claimable =
         terminal && wakeupEligible && sameAgent && (replaying ? replay : resultClaim == null);
       if (candidateId === taskId) {
+        if (claimable && !replaying && settle != null && kind === 'wakeup') {
+          const stamp = task?.settledAt;
+          const settledAt = stamp instanceof Date ? stamp.getTime() : Date.parse(String(stamp));
+          const until = settle.until;
+          if (settledAt > (settle.parentCompletedAt ?? 0) && until > settle.now) {
+            return { status: 'settling', until: new Date(until) };
+          }
+        }
         receiptBacked = task?.completionReceipt === true;
         if (claimable) {
           requestedState = 'ready';
@@ -2870,6 +3083,7 @@ export function createMessageMethods(
     anchor: IContextEntry[];
   }): Promise<boolean> {
     const Message = mongoose.models.Message as Model<IMessage>;
+    /** Server-written once per segment, not a turn write: no schedule claim or generation fence. */
     const result = await Message.updateOne(
       { messageId, user, contextAnchor: { $exists: false } },
       { $set: { contextAnchor: anchor } },
@@ -2887,21 +3101,94 @@ export function createMessageMethods(
   async function updateMessage(
     userId: string,
     message: { messageId: string; [key: string]: unknown },
-    metadata?: { context?: string },
+    metadata?: { context?: string; editPublishedTurn?: boolean },
   ) {
+    const claim = fixedScheduleClaim(deps);
     try {
       const { messageId, ...update } = message;
-      delete update.providerItems;
+      deleteProviderItemsFields(update);
       delete update.checkpointReservation;
+      delete update.playgroundEdge;
+      delete update.playgroundSequence;
+      delete update.playgroundTurn;
+      delete update.playgroundOrigin;
       delete update.snapshotOwner;
       delete update.privateText;
       delete update.privacyRevision;
       delete update.privateTextTokens;
       stripContextFields(update);
-      const updatedMessage = await writeMessage({ messageId, user: userId }, update, {
-        upsert: false,
-        unsetPrivateText: Object.prototype.hasOwnProperty.call(update, 'text'),
-      });
+      const protectedFields = [
+        'text',
+        'content',
+        'isCreatedByUser',
+        'sender',
+        'parentMessageId',
+        'isUserSubmitted',
+        'userSubmittedPaths',
+        'userSubmittedMessageFieldPaths',
+      ];
+      const changesHistory = protectedFields.some((field) =>
+        Object.prototype.hasOwnProperty.call(update, field),
+      );
+      const Message = mongoose.models.Message as Model<IMessage>;
+      const fence = getGenerationWrites();
+      const scoped = fence?.user === userId ? fence : undefined;
+      const target = scoped
+        ? await createGenerationFenceStorage(mongoose).reserveMessage(
+            scoped,
+            scoped.epoch,
+            messageId,
+          )
+        : undefined;
+      if (target === null) throw new Error('Message not found or user not authorized.');
+      const identity = {
+        messageId,
+        user: userId,
+        ...(target &&
+          scoped && {
+            _id: target,
+            conversationId: scoped.conversationId,
+            generationWriteEpoch: scoped.epoch,
+          }),
+      };
+      const changesRetention =
+        Object.prototype.hasOwnProperty.call(update, 'expiredAt') ||
+        Object.prototype.hasOwnProperty.call(update, 'isTemporary');
+      const stored =
+        claim && (changesHistory || changesRetention)
+          ? await Message.findOne(identity)
+              .select('conversationId')
+              .lean<Pick<IMessage, 'conversationId'>>()
+          : null;
+      if (claim && (changesHistory || changesRetention) && !stored) {
+        throw new Error('Message not found or user not authorized.');
+      }
+      const updatedMessage = await writeMessage(
+        {
+          ...identity,
+          ...(stored && { conversationId: stored.conversationId }),
+          ...(changesHistory &&
+            (metadata?.editPublishedTurn
+              ? { playgroundTurn: null }
+              : { playgroundOrigin: { $ne: true } })),
+        },
+        update,
+        {
+          upsert: false,
+          claimWrite:
+            stored && claim
+              ? () =>
+                  claim(
+                    { user: userId, conversationId: stored.conversationId },
+                    {
+                      retention: changesRetention,
+                      session: deps.saveSession,
+                    },
+                  )
+              : undefined,
+          unsetPrivateText: Object.prototype.hasOwnProperty.call(update, 'text'),
+        },
+      );
 
       if (!updatedMessage) {
         throw new Error('Message not found or user not authorized.');
@@ -3358,17 +3645,26 @@ export function createMessageMethods(
     filter: FilterQuery<IMessage>,
     select?: string,
     options: MessageQueryOptions = {},
+    witness?: RowWitness,
   ) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
       const query = Message.find(filter);
       const history = select === CLIENT_MESSAGE_SELECT;
-      if (select) query.select(history ? select.replace('-summary ', '') : select);
+      const projection = markerProjection(
+        history ? select?.replace('-summary ', '') : select,
+        witness,
+      );
+      if (projection) query.select(projection);
       if (options.sort !== false) {
         query.sort(options.sort ?? { createdAt: 1 });
       }
       if (options.limit != null && options.limit > 0) {
         query.limit(options.limit);
+      } else {
+        /* A full history read materializes every row anyway; the driver's default first batch
+           of 101 only adds a getMore round trip to longer chats. Batches still cap at 16 MB. */
+        query.batchSize(HISTORY_BATCH_SIZE);
       }
 
       const rows = await hideTrashedMessageFiles(
@@ -3376,6 +3672,7 @@ export function createMessageMethods(
         await query.lean<IMessage[]>(),
         typeof filter.user === 'string' ? filter.user : undefined,
       );
+      if (witness) for (const row of rows) observe(row, witness);
       if (history) rows.forEach(redactCheckpoint);
       return rows;
     } catch (err) {
@@ -4579,27 +4876,44 @@ export function createMessageMethods(
    * reads. One small read answers which level a branch last ran at and which rows a later history
    * read can skip; the walks themselves are in memory.
    */
-  async function getBranchLinks({
-    user,
-    conversationId,
-  }: {
-    user: string;
-    conversationId: string;
-  }): Promise<BranchLinkRow[]> {
+  async function getBranchLinks(
+    {
+      user,
+      conversationId,
+    }: {
+      user: string;
+      conversationId: string;
+    },
+    witness?: RowWitness,
+  ): Promise<BranchLinkRow[]> {
     const Message = mongoose.models.Message as Model<IMessage>;
-    return Message.find(
-      { user, conversationId },
-      { _id: 0, messageId: 1, parentMessageId: 1, isCreatedByUser: 1, reasoningOverride: 1 },
-    ).lean<BranchLinkRow[]>();
+    const rows = await Message.find({ user, conversationId })
+      .select(
+        markerProjection(
+          '-_id messageId parentMessageId isCreatedByUser reasoningOverride',
+          witness,
+        )!,
+      )
+      .lean<BranchLinkRow[]>();
+    if (witness) rows.forEach((row) => observe(row, witness));
+    return rows;
   }
 
   /**
    * Retrieves a single message from the database.
    */
-  async function getMessage({ user, messageId }: { user: string; messageId: string }) {
+  async function getMessage(
+    { user, messageId }: { user: string; messageId: string },
+    witness?: RowWitness,
+  ) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      return await Message.findOne({ user, messageId }).lean<IMessage>();
+      const query = Message.findOne({ user, messageId });
+      const projection = markerProjection(undefined, witness);
+      if (projection) query.select(projection);
+      const row = await query.lean<IMessage>();
+      if (row && witness) observe(row, witness);
+      return row;
     } catch (err) {
       logger.error('Error getting message:', err);
       throw err;
@@ -4651,12 +4965,15 @@ export function createMessageMethods(
         .select('parentMessageId endpoint files attachments content expiredAt')
         .lean(),
       Conversation.findOne(scope)
-        .select('+messageDeletionInProgress expiredAt endpoint endpointType')
+        .select(
+          '+messageDeletionInProgress +playgroundPublication +playgroundReceipt expiredAt endpoint endpointType',
+        )
         .lean<IConversation>(),
     ]);
     if (
-      isAssistantsEndpoint(conversation?.endpointType ?? conversation?.endpoint) ||
-      isAssistantsEndpoint(stored?.endpoint)
+      isRetiredEndpoint(conversation?.endpoint) ||
+      isRetiredEndpoint(conversation?.endpointType) ||
+      isRetiredEndpoint(stored?.endpoint)
     )
       return 'assistants_history_locked';
     const interrupted = conversation?.messageDeletionInProgress;
@@ -4691,6 +5008,12 @@ export function createMessageMethods(
       stored ??
       (entry?.source && !entry.done ? { _id: entry.source, parentMessageId: entry.parent } : null);
     if (!row) {
+      if (
+        conversation?.playgroundPublication?.published &&
+        conversation.playgroundReceipt?.messageId === messageId
+      ) {
+        return 'conversation_busy' as const;
+      }
       if (interrupted === messageId) await release();
       return;
     }
@@ -4702,9 +5025,17 @@ export function createMessageMethods(
     if (expires) await journal.ensureExpiration();
     // Remove public grants before removing their source. A retry can still find the row.
     await fence?.();
-    // Serialize durable publications with the tree edit on the same conversation document.
+    // New tree edits exclude holds; an interrupted edit can replay its existing claim.
     const claimed = await Conversation.updateOne(
-      { ...scope, $nor: durable, messageDeletionInProgress: { $in: [null, messageId] } },
+      {
+        ...scope,
+        $nor: durable,
+        playgroundPublication: null,
+        $or: [
+          { messageDeletionInProgress: messageId },
+          { messageDeletionInProgress: null, ...noFixedScheduleHold },
+        ],
+      },
       { $set: { messageDeletionInProgress: messageId }, $inc: { agentEventActorEpoch: 1 } },
       { timestamps: false },
     );
@@ -4758,7 +5089,7 @@ export function createMessageMethods(
     }
     const children = await Message.distinct('_id', { ...scope, parentMessageId: messageId });
     const links = await Share.find({ ...scope, messages: { $in: [row._id, ...children] } })
-      .select('messages targetMessageId fixedMessageSet')
+      .select('messages targetMessageId fixedMessageSet publicParents')
       .lean();
     const linkedIds = new Set(links.flatMap((link) => link.messages.map(String)));
     const rows = linkedIds.size
@@ -4772,11 +5103,38 @@ export function createMessageMethods(
         const item = byId.get(String(id));
         return item ? [item] : [];
       });
+      const published = applySharedParents(ordered, link.publicParents);
       const visible =
         link.targetMessageId && !link.fixedMessageSet
-          ? getMessagesUpToTarget(ordered, link.targetMessageId)
-          : ordered;
+          ? getMessagesUpToTarget(published, link.targetMessageId)
+          : published;
       const surviving = visible.filter((item) => item.messageId !== messageId);
+      const publicParent = published.find((item) => item.messageId === messageId)?.parentMessageId;
+      const overrides = (link.publicParents ?? []).flatMap(
+        (edge: { messageId: string; parentMessageId: string }) =>
+          edge.messageId === messageId
+            ? []
+            : [
+                {
+                  messageId: edge.messageId,
+                  parentMessageId:
+                    edge.parentMessageId === messageId
+                      ? (publicParent ?? parent)
+                      : edge.parentMessageId,
+                },
+              ],
+      );
+      const publicParents =
+        publicParent && publicParent !== parent
+          ? retainSharedParents(
+              overrides,
+              surviving.flatMap((item) =>
+                item.parentMessageId === messageId
+                  ? [{ messageId: item.messageId, parentMessageId: publicParent }]
+                  : [],
+              ),
+            )
+          : overrides;
       const retained = [...sharedFileIds(surviving)];
       await fence?.();
       const changed = await Share.updateOne(
@@ -4788,7 +5146,11 @@ export function createMessageMethods(
         },
         {
           $inc: { __v: 1 },
-          $set: { messages: surviving.map((item) => item._id), fixedMessageSet: true },
+          $set: {
+            messages: surviving.map((item) => item._id),
+            fixedMessageSet: true,
+            ...((link.publicParents?.length || publicParents.length) && { publicParents }),
+          },
           $pull: { fileSnapshots: { file_id: { $nin: retained } } },
         },
       );
@@ -4929,6 +5291,7 @@ export function createMessageMethods(
        */
       maxBytes?: number;
     } = {},
+    witness?: RowWitness,
   ) {
     const Message = mongoose.models.Message as Model<IMessage>;
     const {
@@ -4959,7 +5322,11 @@ export function createMessageMethods(
       : [];
     const omitId = tokens.includes('-_id');
     if (tokens.length > 0) {
-      query.select(tokens.filter((token) => token !== '-_id').join(' '));
+      query.select(
+        markerProjection(tokens.filter((token) => token !== '-_id').join(' '), witness)!,
+      );
+    } else if (witness) {
+      query.select(markerProjection(undefined, witness)!);
     }
     /** `_id` makes the order total, so a page boundary inside a run of equal sort values is stable. */
     const ordered = query.sort({ [sortField]: sortOrder, _id: sortOrder }).limit(limit + 1);
@@ -4967,6 +5334,7 @@ export function createMessageMethods(
     let more = false;
     if (maxBytes == null) {
       messages = await ordered.lean<IMessage[]>();
+      if (witness) messages.forEach((row) => observe(row, witness));
       if (history) messages.forEach(redactCheckpoint);
       if (messages.length > limit) {
         messages.pop();
@@ -4978,6 +5346,7 @@ export function createMessageMethods(
       const rows = ordered.lean<IMessage[]>().cursor();
       try {
         for await (const row of rows) {
+          if (witness) observe(row, witness);
           if (history) redactCheckpoint(row as IMessage);
           const size = mongoose.mongo.BSON.calculateObjectSize(row);
           if (messages.length >= limit || (messages.length > 0 && bytes + size > maxBytes)) {
@@ -5096,6 +5465,24 @@ export function createMessageMethods(
       .lean<PrivateTextRead[]>();
   }
 
+  function readHistory<T>(
+    filter: FilterQuery<IMessage>,
+    load: (witness?: RowWitness) => Promise<T>,
+    options?: PublicationRead,
+  ): Promise<T> {
+    if (
+      !deps.readPlaygroundHistory ||
+      typeof filter.user !== 'string' ||
+      typeof filter.conversationId !== 'string'
+    )
+      return load();
+    return deps.readPlaygroundHistory(
+      { user: filter.user, conversationId: filter.conversationId },
+      load,
+      options ?? {},
+    );
+  }
+
   return {
     hasPersistedPrivateText,
     getPersistedPrivateTextId,
@@ -5114,15 +5501,21 @@ export function createMessageMethods(
     getSubagentTaskControlReplay,
     claimSubagentTaskResult,
     releaseSubagentTaskResultClaim,
-    getMessages,
+    getMessages: (filter, select, options) =>
+      readHistory(filter, (witness) => getMessages(filter, select, options, witness), options),
     getConversationTraceRefs,
     hasSampledTraceMessage,
     getMessagesForSubagentThreadView,
     listSubagentTasksForThreads,
-    getMessage,
+    getMessage: (identity) =>
+      deps.readPlaygroundMessage
+        ? deps.readPlaygroundMessage(identity, (witness) => getMessage(identity, witness))
+        : getMessage(identity),
     getRunAnswer,
-    getBranchLinks,
-    getMessagesByCursor,
+    getBranchLinks: (scope, options) =>
+      readHistory(scope, (witness) => getBranchLinks(scope, witness), options),
+    getMessagesByCursor: (filter, options) =>
+      readHistory(filter, (witness) => getMessagesByCursor(filter, options, witness), options),
     searchMessages,
     deleteMessages,
     deleteMessage,

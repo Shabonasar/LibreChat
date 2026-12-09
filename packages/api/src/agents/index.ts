@@ -1,6 +1,7 @@
 export * from './access';
 export * from './avatars';
 export * from './attachments';
+export * from './attachable';
 export * from './chain';
 export * from './callerCapabilities';
 export * from './client';
@@ -12,8 +13,10 @@ export * from './compaction';
 export * from './stop';
 export * from './queuedCompaction';
 export * from './contact';
+export * from './content';
 export * from './context';
 export * from './contextUpdates';
+export * from './historyPrompt';
 export * from './turnContext';
 export * from './control';
 export * from './conversation';
@@ -26,6 +29,12 @@ export * from './eventRetention';
 export * from './envelope';
 export * from './authority';
 export * from './events/subject';
+export {
+  canPersistEventFireError,
+  getInitializedAgentJobMetadata,
+  persistEventTurnSnapshot,
+  shouldPersistEventInitializationError,
+} from './events/project';
 export * from './events/reconcile';
 export { createRedeliverer } from './events/redeliver';
 export type { Redeliverer, RedeliverDeps } from './events/redeliver';
@@ -39,6 +48,7 @@ export type {
   ConnectionSharingDeps,
 } from './events/sharing';
 export * from './events/handlers';
+export { createManualActivity, createManualCapSettlement } from './events/manual';
 export * from './events/setup';
 export * from './events/sources';
 export * from './events/tokens';
@@ -58,6 +68,7 @@ export * from './harvest';
 export * from './backgroundCompletion';
 export * from './backgroundClaims';
 export * from './backgroundCompletionWakeup';
+export * from './completionBranch';
 export * from './initialize';
 export * from './instructions';
 export * from './legacy';
@@ -66,6 +77,7 @@ export * from './listingAvatars';
 export * from './lazySubagents';
 export * from './lazyHistory';
 export * from './memory';
+export * from './builder';
 export * from './management';
 export * from './failures';
 export * from './marketplace';
@@ -93,14 +105,8 @@ export * from './responses';
 export * from './skills';
 export * from './specs';
 export * from './toggles';
-export {
-  ContextPartKeys,
-  listContextParts,
-  contributeContext,
-  assembleSystemPrompt,
-  assembleAdditionalInstructions,
-} from './systemParts';
-export type { ContextKind, ContextPart, ContextAgent } from './systemParts';
+export * from './ephemeral';
+export * from './systemParts';
 export * from './phases';
 export * from './stepBudget';
 export * from './startup';
@@ -127,6 +133,7 @@ export * from './summary';
 export * from './validation';
 export * from './added';
 export * from './load';
+export { createPrimaryAgentAccess } from './authorized';
 export * from './sender';
 export * from './hitl';
 export * from './hooks';
@@ -156,3 +163,5 @@ export * from './turn';
 
 export { createSdkFileHost, createChatSdkFileSession } from './remoteSdk/attachments';
 export type { SdkFileHost, SdkFileSession } from './remoteSdk/attachments';
+
+export * from './sessions/tools';

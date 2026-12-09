@@ -1,7 +1,7 @@
 import { Providers } from '@librechat/agents';
 import { Tools } from 'librechat-data-provider';
 import { logger } from '@librechat/data-schemas';
-import { AGENT_TEMPORAL_INSTRUCTIONS_KEY } from './contextUpdates';
+import { AGENT_TEMPORAL_INSTRUCTIONS_KEY, splitConversationContext } from './contextUpdates';
 
 /**
  * How long a system prompt part keeps its text:
@@ -30,6 +30,8 @@ export interface ContextAgent {
   toolContextMap?: Record<string, unknown>;
   /** Tool runtime context, by tool name: `runtime:<name>` parts. */
   dynamicToolContextMap?: Record<string, unknown>;
+  /** Set by `normalizeAdditionalInstructions`: the `init` block is trimmed before request parts. */
+  trimInitBlock?: boolean;
   /** The turn context delivers the runtime context, so the system prompt leaves it out. */
   runtimeInLedger?: boolean;
 }
@@ -91,7 +93,9 @@ const CONTEXT_PARTS: PartSpec[] = [
  * Tool runtime context that is dated by the conversation start or lists the files available
  * to the conversation. Any other runtime key is treated as per-turn, so a new producer whose
  * text changes every turn cannot break the stable prefix by default; one that is stable
- * within a conversation is registered here.
+ * within a conversation is registered here. Wider than `CONVERSATION_CONTEXT_KEYS`
+ * (`contextUpdates.ts`, the dated keys only), which keeps the byte order of providers without a
+ * conversation block as it is.
  */
 const CONVERSATION_RUNTIME_KEYS = new Set<string>([
   Tools.web_search,
@@ -163,9 +167,20 @@ export function assembleAdditionalInstructions(
   let text = joinBlocks(stageParts('init'));
   const request = stageParts('request');
   if (request.length > 0) {
-    text = joinBlocks([text.trim(), ...request]).trim();
+    text = joinBlocks([agent.trimInitBlock === true ? text.trim() : text, ...request]).trim();
   }
   return text || undefined;
+}
+
+/**
+ * Trims the tail as chat did with `additional_instructions?.trim()` before applying the request
+ * context; paths that never trimmed it (Responses, OpenAI-compatible) keep its bytes.
+ */
+export function normalizeAdditionalInstructions(agent: ContextAgent): void {
+  agent.additional_instructions = agent.additional_instructions?.trim() || undefined;
+  if (agent.contextParts != null) {
+    agent.trimInitBlock = true;
+  }
 }
 
 /**
@@ -243,11 +258,12 @@ function currentTail(agent: ContextAgent): string {
  *
  * - Without `stableContext` the prompt is built as before: tool runtime context
  *   ahead of the tail, everything in `additional_instructions`.
- * - With it, the tail comes first and the runtime context last. With `conversationBlock`
- *   every part but the per-turn ones goes to `conversation_instructions`, which the SDK keeps
- *   right after `instructions` with its own cache breakpoint and never moves; the per-turn
- *   parts stay in `additional_instructions`, which it relocates next to the newest user
- *   message for some providers.
+ * - With it, the runtime context dated by the conversation start is `conversation_instructions`
+ *   (unless the turn context carries it), the tail comes first and the rest of the runtime
+ *   context last. With `conversationBlock` every part but the per-turn ones goes to
+ *   `conversation_instructions`, which the SDK keeps right after `instructions` with its own
+ *   cache breakpoint and never moves; the per-turn parts stay in `additional_instructions`,
+ *   which it relocates next to the newest user message for some providers.
  */
 export function assembleSystemPrompt(
   agent: ContextAgent,
@@ -257,10 +273,16 @@ export function assembleSystemPrompt(
   }: { stableContext?: boolean; conversationBlock?: boolean } = {},
 ): {
   instructions: string;
-  conversation_instructions?: string;
+  conversation_instructions: string;
   additional_instructions: string;
 } {
-  const parts = listContextParts(agent).filter(({ text }) => text !== '');
+  const { conversation, dynamic } = splitConversationContext(
+    agent.dynamicToolContextMap,
+    stableContext && !conversationBlock && agent.runtimeInLedger !== true,
+  );
+  const parts = listContextParts({ ...agent, dynamicToolContextMap: dynamic }).filter(
+    ({ text }) => text !== '',
+  );
   const mapText = (prefix: string, include: (part: ContextPart) => boolean = () => true) =>
     parts
       .filter((part) => part.key.startsWith(prefix) && include(part))
@@ -274,15 +296,17 @@ export function assembleSystemPrompt(
   if (!stableContext) {
     return {
       instructions,
+      conversation_instructions: '',
       additional_instructions: [mapText(ContextPartKeys.runtimePrefix), tail].join('\n').trim(),
     };
   }
   const additional = [tail, mapText(ContextPartKeys.runtimePrefix)].join('\n').trim();
-  if (!conversationBlock) {
-    return { instructions, additional_instructions: additional };
-  }
-  if (additional === '') {
-    return { instructions, conversation_instructions: '', additional_instructions: '' };
+  if (!conversationBlock || additional === '') {
+    return {
+      instructions,
+      conversation_instructions: conversation,
+      additional_instructions: additional,
+    };
   }
 
   const isStable = (part: ContextPart) => !isTurnPart(part);
