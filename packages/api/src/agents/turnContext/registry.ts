@@ -1,17 +1,17 @@
 import { createHash } from 'node:crypto';
-import { canonicalJson } from './canonical';
 import { isMemoryAgentEnabled } from '@librechat/data-schemas';
 import type { IContextEntry } from '@librechat/data-schemas';
-import type { ContextAgent } from '../systemParts';
-import { applyMemoryDiff, diffMemory, renderMemoryUpdate } from './memory';
-import { agentHasInlineMemoryTools, formatMemoryContext } from '../memory';
-import { QUEUED_CODE_FILES_CONTEXT_KEY } from '~/files/code/queued';
-import { AGENT_TEMPORAL_INSTRUCTIONS_KEY } from '../contextUpdates';
-import { ContextPartKeys } from '../systemParts';
 import type { AgentContentInput } from '~/protection/adapters/submissions';
 import type { LiveToolGroups, ToolPlanAgent } from './tools';
+import type { ContextAgent } from '../systemParts';
+import { agentHasInlineMemoryTools, formatMemoryContext } from '../memory';
+import { applyMemoryDiff, diffMemory, renderMemoryUpdate } from './memory';
+import { QUEUED_CODE_FILES_CONTEXT_KEY } from '~/files/code/queued';
+import { AGENT_TEMPORAL_INSTRUCTIONS_KEY } from '../contextUpdates';
+import { TOOL_GROUP_PREFIX, renderToolGroupUpdate } from './tools';
 import { generateArtifactsPrompt } from '~/prompts';
-import { toolGroupSource } from './tools';
+import { ContextPartKeys } from '../systemParts';
+import { canonicalJson } from './canonical';
 
 /** One source state; `value` null means the source is switched off. */
 export type ContextEntry = IContextEntry;
@@ -203,6 +203,23 @@ function collectSegmentProfile({ agent }: SendSnapshot): Array<[string, string]>
   }
   return entries;
 }
+
+/**
+ * Tool groups as a ledger source. The anchor binds a group's tools from its
+ * stored schemas; a group added later is announced and reached through the
+ * dispatcher, and one switched off stays bound but refuses calls. A schema that
+ * changes server-side is announced with the new schema when the user next sends
+ * a message; `tools` itself changes only with the next anchor.
+ */
+const toolGroupSource: ContextSource = {
+  key: TOOL_GROUP_PREFIX,
+  kind: 'state',
+  keepOrder: true,
+  collect: ({ toolGroups }) =>
+    [...(toolGroups?.groups ?? [])].map(([key, { value }]): [string, string] => [key, value]),
+  renderAnchor: () => '',
+  renderUpdate: renderToolGroupUpdate,
+};
 
 /** Registry order is the order of lines in an update and of parts in a new anchor. */
 const SOURCES: ContextSource[] = [

@@ -25,6 +25,7 @@ import type { FileReferences } from './fileReferences';
 import { createChatExpirationDate, createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { activeExpirationFilter, createFallbackRetentionDate } from '~/utils/retention';
 import { createGenerationFenceStorage, getGenerationWrites } from './generationFence';
+import { splitProviderItems, deleteProviderItemsFields } from '~/utils/providerItems';
 import { FixedScheduleConflict, noFixedScheduleHold } from './fixedSchedule';
 import { fitBoundAppSnapshots, hasBoundAppSnapshots } from './appSnapshots';
 import { clearDeletionJournal, deletionJournal } from './deletionJournal';
@@ -35,7 +36,6 @@ import { SERVER_AUTHORED_MESSAGE_FILTER } from '~/utils/authored';
 import { createCheckpointWriter } from './checkpointPublication';
 import { sharedFileIds, getMessagesUpToTarget } from './share';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
-import { splitProviderItems, deleteProviderItemsFields } from '~/utils/providerItems';
 import { holdFiles, holdRows, holdScope } from './fileHolds';
 import { createConversationRetention } from './retention';
 import { hideTrashedMessageFiles } from './messageFiles';
@@ -3083,6 +3083,7 @@ export function createMessageMethods(
     anchor: IContextEntry[];
   }): Promise<boolean> {
     const Message = mongoose.models.Message as Model<IMessage>;
+    /** Server-written once per segment, not a turn write: no schedule claim or generation fence. */
     const result = await Message.updateOne(
       { messageId, user, contextAnchor: { $exists: false } },
       { $set: { contextAnchor: anchor } },
