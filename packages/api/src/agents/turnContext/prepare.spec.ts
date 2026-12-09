@@ -56,6 +56,43 @@ describe('prepareTurnContext', () => {
       ...extra,
     });
 
+  it('does not plan when the hidden servers cannot be read, which would bind hidden schemas', async () => {
+    const reader = jest.fn().mockRejectedValue(new Error('config unreadable'));
+    const req = request();
+    await expect(
+      run(req, {}, history(), { readers: { getHiddenServers: reader } }),
+    ).rejects.toThrow('config unreadable');
+    expect(reader).toHaveBeenCalledWith(req.user);
+  });
+
+  it('resolves the MCP config only for MCP tool groups, reading them with the agent connections', async () => {
+    const resolveMCPConfig = jest.fn().mockResolvedValue({ files: {} });
+    const getServerInstructions = jest.fn().mockResolvedValue({ files: 'Files rule' });
+    const readers = { getHiddenServers: async () => new Set<string>(), getServerInstructions };
+    const req = request();
+    await run(req, {}, history(), { resolveMCPConfig, readers });
+    expect(resolveMCPConfig).not.toHaveBeenCalled();
+
+    const requestScopedConnections = { connections: new Map(), pending: new Map() };
+    await run(req, {}, history(), {
+      resolveMCPConfig,
+      readers,
+      agent: {
+        ...agent(),
+        id: 'agent_1',
+        requestScopedConnections,
+        toolDefinitions: [
+          { name: 'search_mcp_files', description: 'Search.', serverName: 'files' },
+        ],
+      } as Parameters<typeof prepareTurnContext>[0]['agent'],
+    });
+    expect(resolveMCPConfig).toHaveBeenCalledTimes(1);
+    expect(getServerInstructions).toHaveBeenCalledWith(['files'], { files: {} }, req.user, {
+      requestScopedConnections,
+      agentId: 'agent_1',
+    });
+  });
+
   it('stores the net change on the sent user message once the history pass renders it', async () => {
     const req = request();
     const messages = history();
@@ -123,6 +160,49 @@ describe('prepareTurnContext', () => {
   });
 });
 
+describe('prepareTurnContext without a tool dispatcher in the installed SDK', () => {
+  afterEach(() => {
+    jest.resetModules();
+    jest.dontMock('@librechat/agents');
+    jest.dontMock('@librechat/data-schemas');
+  });
+
+  it('keeps the tools as loaded and the rest of the turn context, and warns once', async () => {
+    const warn = jest.fn();
+    jest.resetModules();
+    jest.doMock('@librechat/agents', () => ({
+      ...jest.requireActual('@librechat/agents'),
+      TOOL_DISPATCHER_NAME: undefined,
+    }));
+    jest.doMock('@librechat/data-schemas', () => ({
+      ...jest.requireActual('@librechat/data-schemas'),
+      logger: { warn, error: jest.fn(), debug: jest.fn(), info: jest.fn() },
+    }));
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { prepareTurnContext: prepare } = require('./prepare') as typeof import('./prepare');
+    const turn = async () => {
+      const messages = history();
+      const prepared = await prepare({
+        req: request(),
+        agent: { ...agent(), toolDefinitions: [{ name: 'search_mcp_alpha', serverName: 'alpha' }] },
+        messages,
+        conversationId: 'c1',
+        memories: Promise.resolve(undefined),
+        db: { getConvoContextAnchor: jest.fn().mockResolvedValue(ANCHOR) },
+        readers: { getHiddenServers: async () => new Set() },
+      });
+      renderAll(prepared, messages);
+      return prepared;
+    };
+    const first = await turn();
+    const second = await turn();
+    expect(first?.tools()).toBeUndefined();
+    expect(second?.tools()).toBeUndefined();
+    expect(first?.plan.currentEntries?.map(({ key }) => key)).toContain('runtime:web_search');
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('prepareTurnContext memory', () => {
   const EMPTY = { withKeys: '', withoutKeys: '' };
   const anchored = async ({
@@ -169,6 +249,39 @@ describe('prepareTurnContext memory', () => {
     });
     expect(scopeRunContext(prepared, isolated, live)).toEqual(live);
     expect(scopeRunContext(undefined, handoff, live)).toBe(live);
+  });
+});
+
+describe('prepareTurnContext resets', () => {
+  const agentOf = (provider: string, promptCache: boolean, model: string) => ({
+    provider,
+    model_parameters: { model, promptCache },
+    dynamicToolContextMap: {},
+  });
+  const turn = (agent: ReturnType<typeof agentOf>, anchor: readonly ContextEntry[] | null) =>
+    prepareTurnContext({
+      req: request(),
+      agent,
+      messages: history(),
+      conversationId: 'c1',
+      memories: Promise.resolve(undefined),
+      db: { getConvoContextAnchor: jest.fn().mockResolvedValue(anchor) },
+      readers: { getHiddenServers: async () => new Set() },
+    });
+
+  it.each([
+    ['anthropic', true, true],
+    ['openrouter', true, true],
+    ['bedrock', true, true],
+    ['anthropic', false, false],
+    ['openAI', true, false],
+    ['google', true, false],
+  ])('reports a model change for %s with promptCache %s: %s', async (provider, cache, reported) => {
+    const first = await turn(agentOf(provider, cache, 'model-a'), null);
+    const second = await turn(agentOf(provider, cache, 'model-b'), first?.plan.anchor ?? null);
+    expect(second?.plan.reset).toEqual(['model']);
+    expect(second?.pin).toMatchObject({ messageId: 'u2', anchor: second?.plan.anchor });
+    expect(second?.metadata).toEqual(reported ? { promptCacheReset: ['model'] } : undefined);
   });
 });
 
@@ -256,7 +369,7 @@ describe('prepareResumedTurnContext', () => {
   it('applies the anchor to the agent and returns what is still to store', async () => {
     const resumed = await resume({ messageId: null, withheld: [], anchor: ANCHOR }, {});
     const pending = applyResumedTurnContext(resumed, request());
-    expect(resumed?.agent).toMatchObject({ additional_instructions: 'Anchored project.' });
+    expect(resumed?.primary).toMatchObject({ additional_instructions: 'Anchored project.' });
     expect(pending).toEqual(resumed?.pending);
     expect(applyResumedTurnContext(undefined, request())).toBeUndefined();
   });

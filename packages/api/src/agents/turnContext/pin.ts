@@ -7,4 +7,6 @@ export interface TurnContextPin {
   /** The anchor itself while this turn's segment may not be stored yet. */
   anchor?: IContextEntry[];
   withheld: string[];
+  /** The branch reaches deferred tools through the dispatcher. */
+  dispatch?: boolean;
 }

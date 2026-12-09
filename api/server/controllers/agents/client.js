@@ -2635,6 +2635,7 @@ class AgentClient extends BaseClient {
       opts,
       reusedUserMessage: this.reusedUserMessage,
       memories: sharedMemoryPromise,
+      resolveMCPConfig,
       conversationId: this.conversationId,
       continuation: this.eventActorContinuation,
       deferCurrent: this.contextHandlers != null,
@@ -2643,6 +2644,7 @@ class AgentClient extends BaseClient {
     const turnContext = turnContextSource ? await turnContextSource : undefined;
     this.pendingContextAnchor = turnContext?.pending;
     this.turnContextPin = turnContext?.pin;
+    this.turnContextMetadata = turnContext?.metadata;
     const history = createHistoryPrompt({
       req: this.options.req,
       messages: orderedMessages,
@@ -3617,6 +3619,7 @@ class AgentClient extends BaseClient {
      *   thoughtSignatures?: import('@librechat/api').GoogleThoughtSignatures,
      *   contextUsage?: import('librechat-data-provider').TContextUsageEvent,
      *   usage?: import('librechat-data-provider').TResponseUsage,
+     *   promptCacheReset?: string[],
      * }} */
     const metadata = {};
     const signatures = this.collectedThoughtSignatures;
@@ -3684,6 +3687,7 @@ class AgentClient extends BaseClient {
     if (usage) {
       metadata.usage = usage;
     }
+    Object.assign(metadata, this.turnContextMetadata);
     return Object.keys(metadata).length > 0 ? metadata : undefined;
   }
 
@@ -5576,14 +5580,15 @@ class AgentClient extends BaseClient {
       const resumeMcpManager = getMCPManager();
       const req = this.options.req;
       const resolveMCPConfig = createMCPConfigResolver(() => resolveConfigServers(req));
-      const resumedTurnContext = prepareResumedTurnContext({
+      const resumedTurnContextPromise = prepareResumedTurnContext({
         req,
         agent: this.options.agent,
         conversationId: this.conversationId,
         pin: turnContextPin,
         db,
+        resolveMCPConfig,
       });
-      const [resumeScopedContext] = await Promise.all([
+      const [resumeScopedContext, resumedTurnContext] = await Promise.all([
         buildAgentScopedContext({
           agentIds: agents.map((agent) => agent?.id).filter(Boolean),
           attachmentsByAgentId: this.options.agentContextAttachmentsByAgentId,
@@ -5596,6 +5601,7 @@ class AgentClient extends BaseClient {
           endpointsByAgentId: resumeEndpointsByAgentId,
           tokenCountFn: (text) => countTokens(text),
         }),
+        resumedTurnContextPromise,
         prefetchMCPConfig(agents, resolveMCPConfig),
       ]);
       const resumeScopedAttachmentMap = buildAgentScopedAttachmentMap({
@@ -5639,7 +5645,7 @@ class AgentClient extends BaseClient {
               mcpManager: resumeMcpManager,
               resolveMCPConfig,
               user: this.options.req.user,
-              runContext: { agentFiles: scopedContext },
+              runContext: scopeRunContext(resumedTurnContext, agent, { agentFiles: scopedContext }),
               ephemeralAgent:
                 agent === this.options.agent ? this.options.req.body.ephemeralAgent : undefined,
             });
@@ -5654,7 +5660,7 @@ class AgentClient extends BaseClient {
       );
       /** The resumed run continues the paused turn: same anchor, not the live state. */
       this.pendingContextAnchor = applyResumedTurnContext(
-        resumedTurnContext == null ? undefined : await resumedTurnContext,
+        resumedTurnContext,
         this.options.req,
         reportLocatorTraversalFailure,
       );

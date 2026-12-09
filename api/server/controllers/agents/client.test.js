@@ -9223,6 +9223,9 @@ describe('AgentClient - titleConvo', () => {
             anchor: [
               { key: 'project', value: PROJECT },
               { key: 'runtime:web_search', value: WEB_SEARCH },
+              { key: 'segment:model', value: JSON.stringify(['openAI', 'openAI', 'gpt-4']) },
+              { key: 'segment:agent', value: expect.any(String) },
+              { key: 'segment:provider_tools', value: '[]' },
             ],
           });
           expect(client.turnContextPin).toEqual({
@@ -9232,6 +9235,90 @@ describe('AgentClient - titleConvo', () => {
           });
           expect(result.prompt[2].content).toBe('Next question');
           expect(mockAgent.additional_instructions).toBe(`${PROJECT}\n\n${WEB_SEARCH}`);
+        });
+
+        it('reports the reset on the reply when the provider has a prompt cache', async () => {
+          mockAgent.provider = 'anthropic';
+          mockAgent.model_parameters = { model: 'claude-sonnet-4-5', promptCache: true };
+          models().getConvoContextAnchor.mockResolvedValue([
+            ...ANCHOR,
+            {
+              key: 'segment:model',
+              value: JSON.stringify(['anthropic', 'anthropic', 'claude-old']),
+            },
+          ]);
+
+          await client.buildMessages(history(), 'msg-3', {});
+
+          expect(client.buildResponseMetadata()).toEqual({ promptCacheReset: ['model'] });
+          expect(client.turnContextPin.messageId).toBe('msg-3');
+        });
+
+        it('binds the anchored MCP tools and instructions, and defers a server selected since', async () => {
+          const mcpTool = (server) => ({
+            name: `query_mcp_${server}`,
+            description: `Queries ${server}.`,
+            parameters: { type: 'object', properties: {} },
+            serverName: server,
+          });
+          mockAgent.toolDefinitions = [mcpTool('beta'), mcpTool('alpha')];
+          mockAgent.toolRegistry = new Map(mockAgent.toolDefinitions.map((d) => [d.name, d]));
+          mockAgent.selectedToolNames = ['sys__all__sys_mcp_alpha', 'sys__all__sys_mcp_beta'];
+          const { MCPServersRegistry, MCPManager } = jest.requireActual('@librechat/api');
+          const registrySpy = jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue({
+            getAllServerConfigs: async () => ({
+              alpha: { serverInstructions: 'Alpha rule.' },
+              beta: { serverInstructions: 'Beta rule.' },
+            }),
+            getUserHiddenServerNames: async () => new Set(),
+          });
+          /** Server instructions are read through the MCP manager, as for the system prompt. */
+          const managerSpy = jest
+            .spyOn(MCPManager, 'getInstance')
+            .mockReturnValue(Object.create(MCPManager.prototype));
+          models().getConvoContextAnchor.mockResolvedValue([
+            ...ANCHOR,
+            {
+              key: 'tool:mcp:alpha',
+              value: JSON.stringify({
+                instructions: 'Alpha rule.',
+                tools: [
+                  {
+                    name: 'query_mcp_alpha',
+                    description: 'Queries alpha.',
+                    parameters: { type: 'object', properties: {} },
+                  },
+                ],
+              }),
+            },
+          ]);
+
+          let result;
+          try {
+            result = await client.buildMessages(history(), 'msg-3', {});
+          } finally {
+            registrySpy.mockRestore();
+            managerSpy.mockRestore();
+          }
+
+          expect(promptText(result.prompt[2])).toContain(
+            'Tools of MCP server `beta` are now available.',
+          );
+          expect(promptText(result.prompt[2])).toContain('Beta rule.');
+          expect(mockReq.turnContextUpdates.entries.map(({ key }) => key)).toEqual([
+            'tool:mcp:beta',
+          ]);
+          expect(mockAgent.toolDispatch).toBe(true);
+          expect(
+            mockAgent.toolDefinitions.map(({ name, defer_loading }) => [name, defer_loading]),
+          ).toEqual([
+            ['query_mcp_beta', true],
+            ['query_mcp_alpha', undefined],
+          ]);
+          expect(mockAgent.instructions).toContain('Alpha rule.');
+          expect(mockAgent.instructions).not.toContain('Beta rule.');
+          expect(mockFormatInstructions).not.toHaveBeenCalled();
+          expect(client.turnContextPin.dispatch).toBe(true);
         });
 
         it('keeps the anchored system prompt and announces toggles in the sent message', async () => {
@@ -9278,6 +9365,24 @@ describe('AgentClient - titleConvo', () => {
           expect(mockAgent.additional_instructions).toBe(sentInstructions);
           expect(mockReq.turnContextUpdates).toBeUndefined();
           expect(client.pendingContextAnchor).toBeUndefined();
+        });
+
+        it('keeps the segment and reports no reset when a turn is regenerated on another model', async () => {
+          mockAgent.provider = 'anthropic';
+          mockAgent.model_parameters = { model: 'claude-sonnet-4-5', promptCache: true };
+          models().getConvoContextAnchor.mockResolvedValue([
+            ...ANCHOR,
+            {
+              key: 'segment:model',
+              value: JSON.stringify(['anthropic', 'anthropic', 'claude-old']),
+            },
+          ]);
+
+          await client.buildMessages(history(), 'msg-3', {}, { isRegenerate: true });
+
+          expect(client.buildResponseMetadata()).toBeUndefined();
+          expect(client.pendingContextAnchor).toBeUndefined();
+          expect(client.turnContextPin.messageId).toBeNull();
         });
 
         it('keeps the anchor of the first turn when the first message is regenerated', async () => {
@@ -9338,7 +9443,13 @@ describe('AgentClient - titleConvo', () => {
           expect(client.pendingContextAnchor).toEqual({
             messageId: 'msg-2',
             conversationId: 'convo-123',
-            anchor: [...ANCHOR, { key: 'artifacts', value: 'default' }],
+            anchor: [
+              ...ANCHOR,
+              { key: 'artifacts', value: 'default' },
+              { key: 'segment:model', value: JSON.stringify(['openAI', 'openAI', 'gpt-4']) },
+              { key: 'segment:agent', value: expect.any(String) },
+              { key: 'segment:provider_tools', value: '[]' },
+            ],
           });
           expect(mockAgent.additional_instructions).toContain(artifactsPrompt);
           expect(JSON.stringify(result.prompt)).not.toContain('<context_update>');
@@ -12228,6 +12339,35 @@ describe('AgentClient - resumeCompletion content protection', () => {
         conversationId: 'conversation-123',
         anchor,
       });
+    });
+
+    it('binds the tools of the pinned anchor through the dispatcher on resume', async () => {
+      const { MCPServersRegistry } = jest.requireActual('@librechat/api');
+      const registrySpy = jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue({
+        getAllServerConfigs: async () => ({ alpha: { serverInstructions: 'Alpha rule.' } }),
+        getUserHiddenServerNames: async () => new Set(),
+      });
+      const tool = {
+        name: 'query_mcp_alpha',
+        description: 'Queries alpha.',
+        parameters: { type: 'object', properties: {} },
+      };
+      const anchor = [
+        {
+          key: 'tool:mcp:alpha',
+          value: JSON.stringify({ instructions: 'Alpha rule.', tools: [tool] }),
+        },
+      ];
+      let primary;
+      try {
+        ({ primary } = await resumeWith({ messageId: null, withheld: [], anchor, dispatch: true }));
+      } finally {
+        registrySpy.mockRestore();
+      }
+
+      expect(primary.toolDispatch).toBe(true);
+      expect(primary.instructions).toContain('Alpha rule.');
+      expect(models().getConvoContextAnchor).not.toHaveBeenCalled();
     });
 
     it('reads the stored anchor of the pinned segment once', async () => {

@@ -9,3 +9,4 @@ export {
   storePendingContextAnchor,
 } from './prepare';
 export { applyResumedTurnContext, prepareResumedTurnContext } from './resume';
+export { bindToolPlan } from './tools';
