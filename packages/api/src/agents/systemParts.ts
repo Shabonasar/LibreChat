@@ -32,6 +32,8 @@ export interface ContextAgent {
   dynamicToolContextMap?: Record<string, unknown>;
   /** Set by `normalizeAdditionalInstructions`: the `init` block is trimmed before request parts. */
   trimInitBlock?: boolean;
+  /** The turn context delivers the runtime context, so the system prompt leaves it out. */
+  runtimeInLedger?: boolean;
 }
 
 export const ContextPartKeys = {
@@ -47,6 +49,8 @@ export const ContextPartKeys = {
   rag: 'rag',
   memory: 'memory',
   agentFiles: 'agent_files',
+  /** The segment's anchored context (turn context ledger), replacing the parts it owns. */
+  conversation: 'conversation',
   runtimePrefix: 'runtime:',
 } as const;
 
@@ -81,6 +85,7 @@ const CONTEXT_PARTS: PartSpec[] = [
   { key: ContextPartKeys.memory, kind: 'turn', stage: 'request' },
   /** Extracted text of the agent's own context files. */
   { key: ContextPartKeys.agentFiles, kind: 'static', stage: 'request' },
+  { key: ContextPartKeys.conversation, kind: 'conversation', stage: 'request' },
   { key: ContextPartKeys.runtimePrefix, kind: 'conversation' },
 ];
 
@@ -127,7 +132,9 @@ export function listContextParts(agent: ContextAgent): ContextPart[] {
   const entries = [
     ...mapParts(ContextPartKeys.toolPrefix, agent.toolContextMap),
     ...Object.entries(agent.contextParts ?? {}),
-    ...mapParts(ContextPartKeys.runtimePrefix, agent.dynamicToolContextMap),
+    ...(agent.runtimeInLedger === true
+      ? []
+      : mapParts(ContextPartKeys.runtimePrefix, agent.dynamicToolContextMap)),
   ];
   return entries
     .map(([key, text]) => {
@@ -192,6 +199,21 @@ export function contributeContext(
   agent.additional_instructions = assembleAdditionalInstructions(agent);
 }
 
+/**
+ * Replaces the parts the turn context owns with the segment's anchored block.
+ * The runtime context leaves the system prompt too: the block or the messages carry it.
+ */
+export function setConversationContext(
+  agent: ContextAgent,
+  ownedKeys: readonly string[],
+  block: string,
+): void {
+  const kept = Object.entries(tailParts(agent)).filter(([key]) => !ownedKeys.includes(key));
+  agent.contextParts = { ...Object.fromEntries(kept), [ContextPartKeys.conversation]: block };
+  agent.runtimeInLedger = true;
+  agent.additional_instructions = assembleAdditionalInstructions(agent);
+}
+
 const isTurnPart = (part: ContextPart) => part.kind === 'turn';
 
 /**
@@ -236,12 +258,12 @@ function currentTail(agent: ContextAgent): string {
  *
  * - Without `stableContext` the prompt is built as before: tool runtime context
  *   ahead of the tail, everything in `additional_instructions`.
- * - With it, the runtime context dated by the conversation start is `conversation_instructions`,
- *   the tail comes first and the rest of the runtime context last. With `conversationBlock`
- *   every part but the per-turn ones goes to `conversation_instructions`, which the SDK keeps
- *   right after `instructions` with its own cache breakpoint and never moves; the per-turn parts
- *   stay in `additional_instructions`, which it relocates next to the newest user message for
- *   some providers.
+ * - With it, the runtime context dated by the conversation start is `conversation_instructions`
+ *   (unless the turn context carries it), the tail comes first and the rest of the runtime
+ *   context last. With `conversationBlock` every part but the per-turn ones goes to
+ *   `conversation_instructions`, which the SDK keeps right after `instructions` with its own
+ *   cache breakpoint and never moves; the per-turn parts stay in `additional_instructions`,
+ *   which it relocates next to the newest user message for some providers.
  */
 export function assembleSystemPrompt(
   agent: ContextAgent,
@@ -256,7 +278,7 @@ export function assembleSystemPrompt(
 } {
   const { conversation, dynamic } = splitConversationContext(
     agent.dynamicToolContextMap,
-    stableContext && !conversationBlock,
+    stableContext && !conversationBlock && agent.runtimeInLedger !== true,
   );
   const parts = listContextParts({ ...agent, dynamicToolContextMap: dynamic }).filter(
     ({ text }) => text !== '',
