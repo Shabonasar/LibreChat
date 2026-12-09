@@ -25,6 +25,7 @@ import type { FileReferences } from './fileReferences';
 import { createChatExpirationDate, createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { activeExpirationFilter, createFallbackRetentionDate } from '~/utils/retention';
 import { createGenerationFenceStorage, getGenerationWrites } from './generationFence';
+import { splitProviderItems, deleteProviderItemsFields } from '~/utils/providerItems';
 import { FixedScheduleConflict, noFixedScheduleHold } from './fixedSchedule';
 import { fitBoundAppSnapshots, hasBoundAppSnapshots } from './appSnapshots';
 import { clearDeletionJournal, deletionJournal } from './deletionJournal';
@@ -1460,6 +1461,8 @@ export function createMessageMethods(
         user: userId,
         messageId: params.newMessageId || params.messageId,
       };
+      /** Written only from the provider items `saveMessage` splits off a response's content. */
+      deleteProviderItemsFields(update);
       delete update.artifactRevisions;
       delete update.checkpointReservation;
       delete update.playgroundEdge;
@@ -1483,6 +1486,17 @@ export function createMessageMethods(
       }
       delete update.isTemporary;
       delete update.expiredAt;
+      const split = splitProviderItems(update.content);
+      if (split != null) {
+        update.content = split.content;
+        if (params.isCreatedByUser !== true) {
+          /** Set per key: a resumed turn's content rebuilt from the stream log no longer carries
+           *  the items its paused save stored. */
+          for (const [key, items] of Object.entries(split.providerItems)) {
+            update[`providerItems.${key}`] = items;
+          }
+        }
+      }
       let retentionOnInsert: { expiredAt: Date; isTemporary: false } | undefined;
 
       const forcedTemporary = isForcedTemporaryRetention(interfaceConfig?.retentionMode);
@@ -1883,6 +1897,7 @@ export function createMessageMethods(
         }
         const normalizedMessage = sanitizeMessageUpdate(message);
         delete normalizedMessage.playgroundOrigin;
+        deleteProviderItemsFields(normalizedMessage);
         delete normalizedMessage.snapshotOwner;
         delete normalizedMessage.privateText;
         delete normalizedMessage.privacyRevision;
@@ -3091,6 +3106,7 @@ export function createMessageMethods(
     const claim = fixedScheduleClaim(deps);
     try {
       const { messageId, ...update } = message;
+      deleteProviderItemsFields(update);
       delete update.checkpointReservation;
       delete update.playgroundEdge;
       delete update.playgroundSequence;
