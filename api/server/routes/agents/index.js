@@ -35,7 +35,12 @@ const {
   omitProviderItemsFromEvent,
   toClientResumeState,
 } = require('@librechat/api');
-const { createSseStreamTelemetry } = require('@librechat/api/telemetry');
+const {
+  bindProtectedTelemetry,
+  createSseStreamTelemetry,
+  protectChatReplayTelemetry,
+  protectChatTelemetry,
+} = require('@librechat/api/telemetry');
 const { logger } = require('@librechat/data-schemas');
 const {
   uaParser,
@@ -142,6 +147,7 @@ router.use('/v1/conversations', conversations);
  */
 router.use('/v1', openai);
 
+router.use('/chat', protectChatReplayTelemetry);
 router.use(requireJwtAuth);
 // Capture the short-lived trigger identity immediately after authentication. Downstream
 // middleware reads this stable decision instead of re-verifying an expired token.
@@ -159,11 +165,11 @@ const privateTextIngress = createPrivateTextIngress({
   getLegacyPii: (req) => req.config?.messageFilter?.pii,
   getKey: () => process.env.CREDS_KEY ?? '',
 });
-const chatConfigMiddleware = strictConfigMiddleware;
+const chatConfigMiddleware = protectChatTelemetry(strictConfigMiddleware);
 router.use(
   '/chat',
   rejectPrivateScheduleStream,
-  unless((req) => !isPreDenialTextSubmission(req), strictConfigMiddleware),
+  unless((req) => !isPreDenialTextSubmission(req), chatConfigMiddleware),
   unless((req) => !isPrivateTextChatSubmission(req), privateTextIngress),
 );
 router.use(checkBan);
@@ -224,11 +230,14 @@ router.get('/chat/stream/:streamId', rejectPrivateScheduleStream, async (req, re
   }
   let result;
   const attachmentAbortController = new AbortController();
-  req.on('close', () => {
-    logger.debug(`[AgentStream] Client disconnected from ${streamId}`);
-    attachmentAbortController.abort();
-    result?.unsubscribe();
-  });
+  req.on(
+    'close',
+    bindProtectedTelemetry(() => {
+      logger.debug(`[AgentStream] Client disconnected from ${streamId}`);
+      attachmentAbortController.abort();
+      result?.unsubscribe();
+    }),
+  );
 
   const job = await GenerationJobManager.getJob(streamId);
   if (attachmentAbortController.signal.aborted) {

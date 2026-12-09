@@ -85,6 +85,7 @@ import {
 import { REDIS_STREAM_INTERRUPTED, isRedisOutage, retryRedisFinalization } from './redisOutage';
 import { isRecoveredSteerPayload, RecoveredSteerPayloadMismatchError } from './SteerRecovery';
 import { generationWriteEpoch, monitorProviderLease } from './internal/providerLease';
+import { bindProtectedTelemetry } from '~/protection/telemetry';
 import { projectTerminalEvent } from './terminalProjection';
 import { assertJobStoreV2 } from './jobStoreCapabilities';
 import { getSafeErrorMetadata } from '~/utils/errors';
@@ -6097,7 +6098,7 @@ class GenerationJobManagerClass {
       ...(prepared?.deferDeliveryUntilActivated === true && {
         activate: activateDelivery,
       }),
-      unsubscribe: (): void => {
+      unsubscribe: bindProtectedTelemetry((): void => {
         if (!subscriptionActive) {
           return;
         }
@@ -6134,7 +6135,7 @@ class GenerationJobManagerClass {
           }
         }
         resolveDetached();
-      },
+      }),
     };
     if (detachSignal?.aborted) {
       subscription.unsubscribe();
