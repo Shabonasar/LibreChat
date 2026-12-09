@@ -158,6 +158,7 @@ const {
   loadAgent: loadAgentFn,
   createMultiAgentMapper,
   createHistoryRowMapping,
+  getReasoningReplayFormatOptions,
   filterMalformedContentParts,
   countFormattedMessageTokens,
   createHistoryPrompt,
@@ -4722,6 +4723,7 @@ class AgentClient extends BaseClient {
         needsReasoningContentFormat || freshSkillPrimeNames.size > 0 || useLegacyContent;
       const formatOptions = {
         ...messageFormatOptions,
+        ...getReasoningReplayFormatOptions(this.options.req?.config, this.options.agent),
         compactionSemanticIndex: {
           ...(this.eventActorContinuation === 'warm' && this.compactionSemanticIndexSnapshot != null
             ? { baseSnapshot: this.compactionSemanticIndexSnapshot }
