@@ -37,12 +37,42 @@ import type {
   SubscriptionCreateInput,
   SubscriptionUpdateInput,
   SubscriptionsResponse,
+  SubscriptionGrantStates,
   SubscriptionRunsResponse,
   SubscriptionTestRequest,
+  SubscriptionRunRequest,
+  SubscriptionRunQueued,
+  ManualSubscriptionRun,
   SubscriptionTestResult,
   EventActivityPage,
   Subscription,
 } from './types/subscriptions';
+import type {
+  DiscordApplicationsPage,
+  ConfigureDiscordApplication,
+  DiscordApplicationSummary,
+  DiscordRegistrationStatus,
+  DiscordGuildsPage,
+  DiscordAgentBindingsPage,
+  DiscordBindingTarget,
+  DiscordBindingChange,
+  DiscordBindingStatus,
+  DiscordGuildSummary,
+} from './types/discord';
+import type {
+  TInsightsParams,
+  TInsightsResponse,
+  TInsightsAccessResponse,
+  TInsightsConversationsParams,
+  TInsightsConversationsResponse,
+} from './types/insights';
+import type {
+  ChannelIdentityClient,
+  ChannelIdentityResult,
+  PersonalChannelLink,
+  ChannelLinkRevocation,
+  ChannelConsentView,
+} from './types/channelIdentity';
 import type {
   ResponseReviewView,
   ResponseCancelReceipt,
@@ -62,14 +92,11 @@ import type {
   DeadLetterParams,
   DeadLetterPage,
 } from './types/dead';
-import type {
-  ChannelIdentityClient,
-  ChannelIdentityResult,
-  ChannelLinkView,
-} from './types/channelIdentity';
-import type { TInsightsAccessResponse, TInsightsParams, TInsightsResponse } from './types/insights';
 import type { CodeSetupAttempt, CodeSetupApprovalRequest } from './codeSetup';
+import type { PlaygroundChange, PlaygroundState } from './playground';
 import type { RunGrantView, ConfirmRunGrant } from './types/runGrant';
+import type { HandoffDraft, HandoffProposal } from './handoff';
+import type { CodeWorkspaceSelection } from './code/workspace';
 import type { WatchesResponse } from './types/watches';
 import type { TFileConfig } from './file-config';
 import type * as tl from './types/tools';
@@ -78,16 +105,17 @@ import {
   responseReviewDecisionReceiptSchema,
   responseCancelReceiptSchema,
 } from './types/responseReview';
+import { handoffProposalSchema, handoffConfirmationSchema, handoffReceiptSchema } from './handoff';
 import { codeSetupAttemptSchema, codeSetupApprovalRequestSchema } from './codeSetup';
 import { TOOL_CALL_PREVIEWS_PARAM, TOOL_CALL_PREVIEWS_VERSION } from './previews';
 import * as permissions from './accessPermissions';
 import { setClientLimits } from './clientLimits';
+import { legacyFileListPage } from './file-list';
 import * as endpoints from './api-endpoints';
 import { uploadEventStream } from './upload';
 import * as mcp from './types/mcpServers';
 import * as qt from './types/queuedTurns';
 import * as sch from './types/schedules';
-import * as a from './types/assistants';
 import * as m from './types/mutations';
 import * as ag from './types/agents';
 import * as q from './types/queries';
@@ -97,6 +125,21 @@ import * as config from './config';
 import request from './request';
 import * as s from './schemas';
 import * as r from './roles';
+
+export async function proposeHandoff(draft: HandoffDraft): Promise<HandoffProposal> {
+  return handoffProposalSchema.parse(await request.post(endpoints.handoffProposals(), draft));
+}
+
+export async function confirmHandoff(approval: { id: string; input: string }) {
+  // A confirmation may already have copied or started. Never replay the POST.
+  return handoffConfirmationSchema.parse(
+    await request.post(endpoints.handoffConfirmations(), approval, { _retry: true }),
+  );
+}
+
+export async function getHandoffReceipt(id: string, signal?: AbortSignal) {
+  return handoffReceiptSchema.parse(await request.get(endpoints.handoffReceipt(id), { signal }));
+}
 
 export function listAgentChannels(agentId: string): Promise<AgentChannel[]> {
   return request.get(endpoints.agentChannels(agentId));
@@ -279,6 +322,83 @@ export function removeSlackApp(appId: string, revision: string): Promise<void> {
   });
 }
 
+export function getDiscordApplications(cursor?: string): Promise<DiscordApplicationsPage> {
+  return request.get(
+    endpoints.discordApplications() + (cursor ? '?' + new URLSearchParams({ cursor }) : ''),
+  );
+}
+export function configureDiscordApplication(
+  input: ConfigureDiscordApplication,
+): Promise<DiscordApplicationSummary> {
+  return request.put(endpoints.discordApplications(), input);
+}
+export function getDiscordCommands(
+  applicationId: string,
+  revision: string,
+): Promise<DiscordRegistrationStatus> {
+  return request.get(
+    endpoints.discordCommands(applicationId) + '?' + new URLSearchParams({ revision }),
+  );
+}
+export function registerDiscordCommands(
+  applicationId: string,
+  revision: string,
+): Promise<DiscordRegistrationStatus> {
+  return request.post(endpoints.discordCommands(applicationId), { revision });
+}
+
+export function getDiscordAgentBindings(
+  agentId: string,
+  cursor?: string,
+): Promise<DiscordAgentBindingsPage> {
+  return request.get(
+    endpoints.discordAgentBindings(agentId) + (cursor ? '?' + new URLSearchParams({ cursor }) : ''),
+  );
+}
+export function getDiscordBinding(
+  agentId: string,
+  target: DiscordBindingTarget,
+  inspect = false,
+): Promise<DiscordBindingStatus> {
+  return request.get(
+    endpoints.discordBinding(agentId) +
+      '?' +
+      new URLSearchParams({ ...target, ...(inspect && { inspect: 'true' }) }),
+  );
+}
+export function assignDiscordBinding(
+  agentId: string,
+  change: DiscordBindingChange,
+): Promise<{ revision: string }> {
+  return request.put(endpoints.discordBinding(agentId), change);
+}
+export function removeDiscordBinding(
+  agentId: string,
+  change: DiscordBindingChange & { expectedRevision: string },
+): Promise<{ revision: string }> {
+  return request.deleteWithOptions(endpoints.discordBinding(agentId), { data: change });
+}
+
+export function getDiscordGuilds(cursor?: string): Promise<DiscordGuildsPage> {
+  return request.get(
+    endpoints.discordGuilds() + (cursor ? '?' + new URLSearchParams({ cursor }) : ''),
+  );
+}
+export function disconnectDiscordGuild(
+  installationId: string,
+  revision: string,
+): Promise<DiscordGuildSummary> {
+  return request.deleteWithOptions(endpoints.discordGuilds(installationId), { data: { revision } });
+}
+
+export function connectDiscordGuild(input: {
+  applicationId: string;
+  returning?: { id: string; tenantId?: string };
+  installationId?: string;
+}): Promise<{ url: string; flowId: string; expiresInSeconds: number }> {
+  return request.post(endpoints.discordConnect(), input);
+}
+
 export function connectSlackWorkspace(
   workspaceId?: string,
   appId?: string,
@@ -299,23 +419,23 @@ export function cancelSlackWorkspaceInstall(flowId: string): Promise<void> {
 }
 
 export const channelIdentityClient: ChannelIdentityClient = {
-  preview: (ticket): Promise<ChannelIdentityResult<ChannelLinkView>> =>
+  preview: (ticket): Promise<ChannelIdentityResult<ChannelConsentView>> =>
     request.post(`${endpoints.apiBaseUrl()}/api/channels/links/preview`, { ticket }),
-  accept: ({ ticket, expectedRevision }): Promise<ChannelIdentityResult<ChannelLinkView>> =>
+  accept: ({ ticket, expectedRevision }): Promise<ChannelIdentityResult<ChannelConsentView>> =>
     request.post(`${endpoints.apiBaseUrl()}/api/channels/links/accept`, {
       ticket,
       revision: expectedRevision,
     }),
-  list: (): Promise<ChannelLinkView[]> =>
+  list: (): Promise<PersonalChannelLink[]> =>
     request.get(`${endpoints.apiBaseUrl()}/api/channels/links`),
-  revoke: (linkId, revision): Promise<ChannelIdentityResult<ChannelLinkView>> =>
+  revoke: (linkId, revision): Promise<ChannelIdentityResult<ChannelLinkRevocation>> =>
     request.deleteWithOptions(
       `${endpoints.apiBaseUrl()}/api/channels/links/${encodeURIComponent(linkId)}`,
       { data: { revision } },
     ),
 };
 
-export function getInsights(params: TInsightsParams = {}): Promise<TInsightsResponse> {
+function insightsQuery(params: TInsightsConversationsParams): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (Array.isArray(value)) {
@@ -324,8 +444,18 @@ export function getInsights(params: TInsightsParams = {}): Promise<TInsightsResp
       query.set(key, String(value));
     }
   }
-  const suffix = query.toString() ? `?${query.toString()}` : '';
-  return request.get(`${endpoints.insights()}${suffix}`);
+  const suffix = query.toString();
+  return suffix ? `?${suffix}` : '';
+}
+
+export function getInsights(params: TInsightsParams = {}): Promise<TInsightsResponse> {
+  return request.get(`${endpoints.insights()}${insightsQuery(params)}`);
+}
+
+export function getInsightsConversations(
+  params: TInsightsConversationsParams = {},
+): Promise<TInsightsConversationsResponse> {
+  return request.get(`${endpoints.insightsConversations()}${insightsQuery(params)}`);
 }
 
 export function getInsightsAccess(): Promise<TInsightsAccessResponse> {
@@ -649,8 +779,8 @@ export const login = (payload: t.TLoginUser): Promise<t.TLoginResponse> => {
   return request.post(endpoints.login(), payload);
 };
 
-export const logout = (): Promise<m.TLogoutResponse> => {
-  return request.post(endpoints.logout());
+export const logout = (options?: { signal?: AbortSignal }): Promise<m.TLogoutResponse> => {
+  return request.post(endpoints.logout(), undefined, options);
 };
 
 export const register = (payload: t.TRegisterUser) => {
@@ -766,124 +896,6 @@ export const getModels = async (endpoint?: string): Promise<t.TModelsConfig> => 
   return endpoint == null ? models : { [endpoint]: models[endpoint] ?? [] };
 };
 
-/* Assistants */
-
-export const createAssistant = ({
-  version,
-  ...data
-}: a.AssistantCreateParams): Promise<a.Assistant> => {
-  return request.post(endpoints.assistants({ version }), data);
-};
-
-export const getAssistantById = ({
-  endpoint,
-  assistant_id,
-  version,
-  model,
-}: {
-  endpoint: s.AssistantsEndpoint;
-  assistant_id: string;
-  version: number | string;
-  model?: string | null;
-}): Promise<a.Assistant> => {
-  return request.get(
-    endpoints.assistants({
-      path: encodeURIComponent(assistant_id),
-      options: model ? { model } : undefined,
-      endpoint,
-      version,
-    }),
-  );
-};
-
-export const updateAssistant = ({
-  assistant_id,
-  data,
-  version,
-}: {
-  assistant_id: string;
-  data: a.AssistantUpdateParams;
-  version: number | string;
-}): Promise<a.Assistant> => {
-  return request.patch(
-    endpoints.assistants({
-      path: assistant_id,
-      version,
-    }),
-    data,
-  );
-};
-
-export const deleteAssistant = ({
-  assistant_id,
-  model,
-  endpoint,
-  version,
-}: m.DeleteAssistantBody & { version: number | string }): Promise<void> => {
-  return request.delete(
-    endpoints.assistants({
-      path: assistant_id,
-      options: { model, endpoint },
-      version,
-    }),
-  );
-};
-
-export const listAssistants = (
-  params: a.AssistantListParams,
-  version: number | string,
-): Promise<a.AssistantListResponse> => {
-  return request.get(
-    endpoints.assistants({
-      version,
-      options: params,
-    }),
-  );
-};
-
-export function getAssistantDocs({
-  endpoint,
-  version,
-}: {
-  endpoint: s.AssistantsEndpoint | string;
-  version: number | string;
-}): Promise<a.AssistantDocument[]> {
-  if (!s.isAssistantsEndpoint(endpoint)) {
-    return Promise.resolve([]);
-  }
-  return request.get(
-    endpoints.assistants({
-      path: 'documents',
-      version,
-      options: { endpoint },
-      endpoint: endpoint as s.AssistantsEndpoint,
-    }),
-  );
-}
-
-/* Tools */
-
-export const getAvailableTools = (
-  _endpoint: s.AssistantsEndpoint | s.EModelEndpoint.agents,
-  version?: number | string,
-): Promise<s.TPlugin[]> => {
-  let path = '';
-  if (s.isAssistantsEndpoint(_endpoint)) {
-    const endpoint = _endpoint as s.AssistantsEndpoint;
-    path = endpoints.assistants({
-      path: 'tools',
-      endpoint: endpoint,
-      version: version ?? config.defaultAssistantsVersion[endpoint],
-    });
-  } else {
-    path = endpoints.agents({
-      path: 'tools',
-    });
-  }
-
-  return request.get(path);
-};
-
 /* MCP Tools - Decoupled from regular tools */
 
 export const getMCPTools = (): Promise<q.MCPServersResponse> => {
@@ -931,8 +943,37 @@ export const getToolCalls = (params: q.GetToolCallParams): Promise<q.ToolCallRes
 
 /* Files */
 
-export const getTrashedFiles = (cursor?: string): Promise<f.FilePage<f.TrashedFile>> =>
-  request.get(endpoints.fileTrash(), cursor ? { params: { cursor } } : undefined);
+export const getTrashedFiles = (
+  cursorOrParams?: string | f.TrashListQueryParams,
+  signal?: AbortSignal,
+): Promise<f.TrashPage> => {
+  const params: Record<string, string | number> = {};
+  if (typeof cursorOrParams === 'string') {
+    if (cursorOrParams) {
+      params.cursor = cursorOrParams;
+    }
+  } else if (cursorOrParams) {
+    for (const [key, value] of Object.entries(cursorOrParams)) {
+      if (key === 'paged') {
+        if (value === true) {
+          params.paged = 'true';
+        }
+        continue;
+      }
+      if (value !== undefined && value !== '') {
+        params[key] = value as string | number;
+      }
+    }
+  }
+  const config: { params?: Record<string, string | number>; signal?: AbortSignal } = {};
+  if (Object.keys(params).length > 0) {
+    config.params = params;
+  }
+  if (signal) {
+    config.signal = signal;
+  }
+  return request.get(endpoints.fileTrash(), Object.keys(config).length > 0 ? config : undefined);
+};
 export const trashFile = (id: string): Promise<void> => request.post(endpoints.trashedFile(id));
 export const restoreFile = (id: string): Promise<void> => request.post(endpoints.restoreFile(id));
 async function changeFileTrash(path: string, fileIds: string[]): Promise<f.FileTrashResult> {
@@ -984,6 +1025,30 @@ export const getFiles = (params?: { limit?: number }): Promise<f.TFile[]> => {
     endpoints.files(),
     params?.limit != null ? { params: { limit: params.limit } } : undefined,
   );
+};
+
+export const getFilesPage = async (
+  params: f.FileListQueryParams = {},
+  signal?: AbortSignal,
+): Promise<f.FileListPage> => {
+  const query: Record<string, string | number> = { paged: 'true' };
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') {
+      query[key] = value;
+    }
+  }
+  const url = endpoints.files();
+  const page = await request.get<f.FileListPage | f.TFile[]>(url, { params: query, signal });
+  if (!Array.isArray(page)) {
+    return page;
+  }
+  if (params.cursor) {
+    throw new Error('The file server did not honor the paging cursor');
+  }
+  // Old replicas honor limit but ignore the paging and filter parameters.
+  const files =
+    page.length > 0 && params.limit != null ? await request.get<f.TFile[]>(url, { signal }) : page;
+  return legacyFileListPage(files, params);
 };
 
 /**
@@ -1050,17 +1115,6 @@ export const markFilesUsage = (body: f.TFilesUsageBody): Promise<f.TFilesUsageRe
 
 /* actions */
 
-export const updateAction = (data: m.UpdateActionVariables): Promise<m.UpdateActionResponse> => {
-  const { assistant_id, version, ...body } = data;
-  return request.post(
-    endpoints.assistants({
-      path: `actions/${assistant_id}`,
-      version,
-    }),
-    body,
-  );
-};
-
 export function getActions(): Promise<ag.Action[]> {
   return request.get(
     endpoints.agents({
@@ -1068,21 +1122,6 @@ export function getActions(): Promise<ag.Action[]> {
     }),
   );
 }
-
-export const deleteAction = async ({
-  assistant_id,
-  action_id,
-  model,
-  version,
-  endpoint,
-}: m.DeleteActionVariables & { version: number | string }): Promise<void> =>
-  request.delete(
-    endpoints.assistants({
-      path: `actions/${assistant_id}/${action_id}/${model}`,
-      version,
-      endpoint,
-    }),
-  );
 
 /**
  * Agents
@@ -1190,13 +1229,10 @@ export const getMarketplaceAgents = (params: ag.AgentListParams): Promise<ag.Age
 
 /* Tools */
 
-export const getAvailableAgentTools = (): Promise<s.TPlugin[]> => {
-  return request.get(
-    endpoints.agents({
-      path: 'tools',
-    }),
-  );
-};
+export const getAvailableAgentTools = (): Promise<s.TPlugin[]> =>
+  request.get(endpoints.agents({ path: 'tools' }));
+
+export const getAvailableTools = getAvailableAgentTools;
 
 /* Actions */
 
@@ -1281,18 +1317,6 @@ export const uploadAvatar = (data: FormData): Promise<f.AvatarUploadResponse> =>
   return request.postMultiPart(endpoints.avatar(), data);
 };
 
-export const uploadAssistantAvatar = (data: m.AssistantAvatarVariables): Promise<a.Assistant> => {
-  return request.postMultiPart(
-    endpoints.assistants({
-      isAvatar: true,
-      path: `${data.assistant_id}/avatar`,
-      options: { model: data.model, endpoint: data.endpoint },
-      version: data.version,
-    }),
-    data.formData,
-  );
-};
-
 export const uploadAgentAvatar = (data: m.AgentAvatarVariables): Promise<ag.Agent> => {
   return request.postMultiPart(
     `${endpoints.images()}/agents/${data.agent_id}/avatar`,
@@ -1341,7 +1365,6 @@ export const getCodeOutputDownload = async (url: string): Promise<AxiosResponse>
 export const deleteFiles = async (payload: {
   files: f.BatchFile[];
   agent_id?: string;
-  assistant_id?: string;
   tool_resource?: tl.EToolResources;
 }): Promise<f.DeleteFilesResponse> =>
   request.deleteWithOptions(endpoints.files(), {
@@ -1575,6 +1598,17 @@ export const branchMessage = async (
   return request.post(withToolCallPreviews(endpoints.messagesBranch()), payload);
 };
 
+export function getPlayground(conversationId: string): Promise<PlaygroundState> {
+  return request.get(endpoints.playground(conversationId));
+}
+
+export function changePlayground(
+  conversationId: string,
+  change: PlaygroundChange,
+): Promise<{ messageId: string }> {
+  return request.post(endpoints.playground(conversationId), change);
+}
+
 export function deleteMessage(payload: {
   conversationId: string;
   messageId: string;
@@ -1732,6 +1766,13 @@ export function setFileExclusion(
   return request.post(endpoints.fileExclusion(conversationId), body);
 }
 
+export function setCodeApprovalMode(
+  conversationId: string,
+  body: t.TCodeApprovalModeRequest,
+): Promise<t.TCodeApprovalModeResponse> {
+  return request.post(endpoints.codeApprovalMode(conversationId), body);
+}
+
 export function getConversationPullRequest(
   conversationId: string,
   options?: { signal?: AbortSignal },
@@ -1855,6 +1896,37 @@ export function getScheduleRunHistory(
   params: { before?: string; limit?: number } = {},
 ): Promise<sch.TScheduleRunHistory> {
   return request.get(endpoints.scheduleRuns(params));
+}
+
+export function getFixedSchedulePause(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<sch.TFixedSchedulePause> {
+  return request.get(endpoints.fixedSchedulePause(runId), { signal });
+}
+
+export function getFixedScheduleStop(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<sch.TFixedScheduleStop> {
+  return request.get(endpoints.fixedScheduleStop(runId), { signal });
+}
+
+export async function stopFixedSchedule(
+  runId: string,
+  conversationId: string,
+  stopRef: string,
+): Promise<void> {
+  const response = await request.authenticatedFetch(endpoints.fixedScheduleStop(runId), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-librechat-fixed-stop-token': stopRef },
+    body: JSON.stringify({ conversationId }),
+  });
+  if (!response.ok) {
+    throw Object.assign(new Error('Fixed schedule Stop failed'), {
+      response: { status: response.status },
+    });
+  }
 }
 
 export function queueLiveCompaction(payload: {
@@ -2435,6 +2507,10 @@ export function getAllEffectivePermissions(
 }
 
 // SharePoint Graph API Token
+export function downloadSharePointFile(driveId: string, itemId: string, signal: AbortSignal) {
+  return request.authenticatedFetch(endpoints.sharePointDownload(driveId, itemId), { signal });
+}
+
 export function getGraphApiToken(params: q.GraphTokenParams): Promise<q.GraphTokenResponse> {
   return request.get(endpoints.graphToken(params.scopes));
 }
@@ -2451,8 +2527,11 @@ export const getActiveJobs = (): Promise<ActiveJobsResponse> => {
 export function getScheduleMCPConsent(id: string): Promise<RunGrantView> {
   return request.get(endpoints.scheduleMCPConsent(id));
 }
-export function getScheduleMCPOffer(agentId: string): Promise<RunGrantView> {
-  return request.post(endpoints.scheduleMCPOffer(), { agent_id: agentId });
+export function getScheduleMCPOffer(
+  agentId: string,
+  options?: { scheduleId?: string; codeWorkspaces?: CodeWorkspaceSelection[] | null },
+): Promise<RunGrantView> {
+  return request.post(endpoints.scheduleMCPOffer(), { agent_id: agentId, ...options });
 }
 export function confirmScheduleMCPConsent(
   id: string,
@@ -2518,6 +2597,13 @@ export function getAgentEventSubscriptionRuns(
 ): Promise<SubscriptionRunsResponse> {
   return request.get(endpoints.agentEventSubscriptionRuns(id, limit));
 }
+export function getAgentEventSubscriptionReceipt(
+  id: string,
+  key: string,
+  options: { signal?: AbortSignal; timeout: number },
+): Promise<ManualSubscriptionRun> {
+  return request.get(endpoints.agentEventSubscriptionReceipt(id, key), options);
+}
 /** What the subscription's latest events did, the latest first; `before` pages further back. */
 export function getAgentEventSubscriptionActivity(
   id: string,
@@ -2534,6 +2620,13 @@ export function getAgentEventSetupActivity(before?: string): Promise<EventActivi
   return request.get(endpoints.agentEventSetupActivity(before));
 }
 /** Runs a sample of one event type through the subscription's rules; nothing is started. */
+export function runAgentEventSubscription(
+  id: string,
+  body: SubscriptionRunRequest,
+): Promise<SubscriptionRunQueued> {
+  return request.post(endpoints.agentEventSubscriptionRun(id), body);
+}
+
 export function testAgentEventSubscription(
   id: string,
   body: SubscriptionTestRequest,
@@ -2609,6 +2702,9 @@ export function dismissAgentEventDeadLetter(id: string): Promise<DeadLetterDismi
 }
 export function getAgentEventSubscriptionGrant(id: string): Promise<RunGrantView> {
   return request.get(endpoints.agentEventSubscriptionGrant(id));
+}
+export function getAgentEventSubscriptionGrants(): Promise<SubscriptionGrantStates> {
+  return request.get(endpoints.agentEventSubscriptionGrants());
 }
 export function confirmAgentEventSubscriptionGrant(
   id: string,

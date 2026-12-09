@@ -3,7 +3,9 @@ import {
   Constants,
   EModelEndpoint,
   isAgentsEndpoint,
+  isRetiredEndpoint,
   parseCompactConvo,
+  eModelEndpointSchema,
   isEphemeralAgentId,
   getEphemeralSender,
   appendAgentIdSuffix,
@@ -25,7 +27,6 @@ import {
   synthesizeToggleToolOptions,
 } from '~/agents/toggles';
 import { requiresEphemeralUserConnection, validateMCPServerConfig } from '~/mcp/utils';
-import { orderNames } from '~/agents/promptCache';
 import { applyModelSpecPreset, resolveModelSpecForEndpoint } from '~/modelSpecs';
 import { resolveMCPClientCapabilityProfile } from '~/mcp/capabilities';
 import { getLookupConcurrency } from '~/utils/concurrency';
@@ -33,6 +34,7 @@ import { getAgentInferencePolicy } from '~/agents/input';
 import { getCustomEndpointConfig } from '~/app/config';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { mapWithConcurrency } from '~/utils/promise';
+import { orderNames } from '~/agents/promptCache';
 
 const { mcp_all, mcp_delimiter } = Constants;
 
@@ -183,7 +185,12 @@ function parseAddedConversation({
 }): ModelSpecParsedBody | null {
   /** Only a custom endpoint has no schema of its own, and the pane is sent as
    *  stored, without the `endpointType` the client derives for the primary. */
-  const endpointType = conversation.endpointType ?? EModelEndpoint.custom;
+  if (isRetiredEndpoint(endpoint) || isRetiredEndpoint(conversation.endpointType)) return null;
+  const parsedType = eModelEndpointSchema.safeParse(
+    conversation.endpointType ?? EModelEndpoint.custom,
+  );
+  if (!parsedType.success) return null;
+  const endpointType = parsedType.data;
   const { customParams } = getAgentInferencePolicy(endpoint, appConfig);
   const defaultParamsEndpoint = customParams?.defaultParamsEndpoint;
   try {

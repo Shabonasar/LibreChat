@@ -10,6 +10,7 @@ jest.mock('@librechat/agents', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  ...jest.requireActual('../__test-utils__/playground'),
   handleDeleteMessage: jest.requireActual('@librechat/api').handleDeleteMessage,
   GenerationJobManager: {
     getCleanupBlockingJobIdsForConversations: jest.fn().mockResolvedValue([]),
@@ -29,14 +30,16 @@ jest.mock('@librechat/api', () => ({
   countTokens: jest.fn().mockResolvedValue(10),
   sendFeedbackScore: jest.fn().mockResolvedValue(undefined),
   traceIdForMessage: jest.fn((messageId) => `trace-${messageId}`),
-  CHILD_THREAD_READ_ONLY_ERROR: 'Child thread is view-only.',
-  isSubagentThreadWriteBlocked: jest.fn().mockResolvedValue(false),
+  createConversationWriteGuard: jest.requireActual('../../../../packages/api/src/agents/guard')
+    .createConversationWriteGuard,
   requireFeedbackEnabled: (req, res, next) => next(),
 }));
 
 jest.mock('~/server/services/Config', () => ({ getAppConfig: jest.fn() }));
 
-jest.mock('~/server/services/Endpoints/agents/subagentThreadStore', () => ({}));
+jest.mock('~/server/services/Endpoints/agents/subagentThreadStore', () => ({
+  isThreadActiveForOwner: jest.fn().mockReturnValue(false),
+}));
 
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
@@ -59,6 +62,7 @@ jest.mock('~/models', () => ({
   getMessages: jest.fn(),
   updateMessage: jest.fn(),
   deleteMessage: jest.fn(),
+  getConvo: jest.fn().mockResolvedValue(null),
   acquireResourceLock: jest.fn().mockResolvedValue(true),
   renewResourceLock: jest.fn().mockResolvedValue(true),
   releaseResourceLock: jest.fn().mockResolvedValue(true),
@@ -241,6 +245,19 @@ describe('DELETE /:conversationId/:messageId – route handler', () => {
       },
       expect.any(Function),
     );
+  });
+
+  it('rejects a retired conversation before taking the history lease', async () => {
+    const { getConvo, acquireResourceLock } = require('~/models');
+    getConvo.mockResolvedValueOnce({ endpointType: 'azureAssistants' });
+
+    const response = await request(app).delete('/api/messages/convo-1/msg-owned');
+
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe('CONVERSATION_ENDPOINT_RETIRED');
+    expect(getConvo).toHaveBeenCalledWith(authenticatedUserId, 'convo-1', { omitMessages: true });
+    expect(acquireResourceLock).not.toHaveBeenCalled();
+    expect(deleteMessage).not.toHaveBeenCalled();
   });
 
   it('refuses a running conversation without writing', async () => {

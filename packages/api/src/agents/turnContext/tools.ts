@@ -1,16 +1,17 @@
+import { TOOL_DISPATCHER_NAME } from '@librechat/agents';
 import {
   Constants,
   actionDelimiter,
   isActionTool,
   normalizeServerName,
 } from 'librechat-data-provider';
-import { TOOL_DISPATCHER_NAME } from '@librechat/agents';
 import type { LCTool, LCToolRegistry, ToolDispatchOptions } from '@librechat/agents';
-import type { ContextEntry, ContextSource, TurnContextAgent } from './registry';
+import type { IContextEntry } from '@librechat/data-schemas';
 import { builtinCapability, builtinRank, isUndispatchable, schemaProfile } from './builtins';
 import { getToolDefinition } from '~/tools/registry/definitions';
-import { formatMCPServerInstructions, sortNames } from '~/mcp/utils';
+import { formatMCPServerInstructions } from '~/mcp/utils';
 import { toolkitParent } from '~/tools/toolkits/mapping';
+import { sortNames } from '~/agents/promptCache';
 
 /**
  * Ledger key prefix of a tool group: `tool:builtin:<capability>`, `tool:mcp:<server>`,
@@ -302,11 +303,11 @@ function renderGroupChange(label: string, previous: ToolGroupValue, current: Too
  * to call it through the dispatcher, since its schemas are not in `tools`; or what changed
  * in a group it already knows.
  */
-function renderToolGroupUpdate(
+export function renderToolGroupUpdate(
   key: string,
   value: string | null,
   previous: string | null,
-  _agent: TurnContextAgent,
+  _agent: ToolPlanAgent,
   wasKnown = false,
   lastSeen: string | null = null,
 ): string {
@@ -336,23 +337,6 @@ function renderToolGroupUpdate(
   (group?.tools ?? []).forEach((tool) => lines.push(...describeSchema(tool)));
   return lines.join('\n');
 }
-
-/**
- * Tool groups as a ledger source. The anchor binds a group's tools from its
- * stored schemas; a group added later is announced and reached through the
- * dispatcher, and one switched off stays bound but refuses calls. A schema that
- * changes server-side is announced with the new schema when the user next sends
- * a message; `tools` itself changes only with the next anchor.
- */
-export const toolGroupSource: ContextSource = {
-  key: TOOL_GROUP_PREFIX,
-  kind: 'state',
-  keepOrder: true,
-  collect: ({ toolGroups }) =>
-    [...(toolGroups?.groups ?? [])].map(([key, { value }]): [string, string] => [key, value]),
-  renderAnchor: () => '',
-  renderUpdate: renderToolGroupUpdate,
-};
 
 const byToolName = (groups: ReadonlyMap<string, LiveToolGroup>) =>
   new Map(
@@ -388,7 +372,7 @@ export function planTools({
   dispatch,
 }: {
   agent: ToolPlanAgent;
-  anchor: readonly ContextEntry[];
+  anchor: readonly IContextEntry[];
   toolGroups?: LiveToolGroups;
   dispatch: boolean;
 }): ToolPlan {
@@ -464,12 +448,27 @@ export function getToolDispatch(
   if (agent.toolDispatch !== true) {
     return undefined;
   }
-  const dispatchable = new Set(
-    (agent.toolDefinitions ?? [])
-      .filter((def) => def.defer_loading === true)
-      .map((def) => def.name),
-  );
+  const dispatchable = new Set<string>();
+  for (const def of agent.toolDefinitions ?? []) {
+    if (def.defer_loading === true) {
+      dispatchable.add(def.name);
+    }
+  }
   return { canDispatch: (name: string) => dispatchable.has(name) };
+}
+
+/**
+ * Makes a tool execution context read the agent's tool registry and dispatcher policy when
+ * a tool runs: the turn context's tool plan replaces both after initialization.
+ */
+export function bindToolPlan<T extends object>(
+  context: T,
+  agent: Pick<ToolPlanAgent, 'toolDispatch' | 'toolDefinitions' | 'toolRegistry'>,
+): T & { readonly toolRegistry?: LCToolRegistry; readonly toolDispatch?: ToolDispatchOptions } {
+  return Object.defineProperties(context, {
+    toolRegistry: { enumerable: true, get: () => agent.toolRegistry },
+    toolDispatch: { enumerable: true, get: () => getToolDispatch(agent) },
+  });
 }
 
 /** Applies a tool plan to the agent the run is built from, keeping the loaded tools aside. */
@@ -499,7 +498,7 @@ export function applyToolPlan(agent: ToolPlanAgent, plan: ToolPlan): void {
  * leave the prompt. A loaded group with a hidden name is a user-sourced server: it stays.
  */
 export function findToolResets(
-  anchor: readonly ContextEntry[],
+  anchor: readonly IContextEntry[],
   toolGroups: LiveToolGroups,
 ): string[] {
   const reasons = new Set<string>();

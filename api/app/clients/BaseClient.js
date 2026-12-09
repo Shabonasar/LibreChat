@@ -10,6 +10,7 @@ const {
   extractFileContext,
   getReferencedQuotes,
   applyTurnDelivery,
+  sendTurnCompletion,
   encodeAndFormatAudios,
   encodeAndFormatVideos,
   getTransactionsConfig,
@@ -25,6 +26,7 @@ const {
   withoutUnsentFiles,
   isModelBoundAttachmentFile,
   isToolOwnedAttachment,
+  partitionRequestAttachments,
   withBalanceReservations,
   findCheckpointSummaryPart,
   getSummaryPartText,
@@ -34,11 +36,9 @@ const {
   seedTurnConversation,
   announceReply,
   needsRetentionConversation,
-  getConversationWriteContext,
+  saveTurnMessageAfterConversation,
   savePrivateTextMessage,
-  getTurnUserMessageCreatedAt,
-  getTurnContextUpdates,
-  isStableContextEnabled,
+  getTurnSaveMetadata,
   storePendingContextAnchor,
   stampPrivateTextMessage,
   deferPrivateTextStart,
@@ -49,6 +49,9 @@ const {
   skillMessageFields,
   isTemporaryTurn,
   loadHistoryRows,
+  isStableContextEnabled,
+  orderHistory,
+  selectReusedUserMessage,
   stampMessageTrigger,
 } = require('@librechat/api');
 const {
@@ -466,8 +469,17 @@ class BaseClient {
     let responseMessageId =
       opts.responseMessageId ?? opts.preallocatedResponseMessageId ?? crypto.randomUUID();
     let head = isEdited ? responseMessageId : parentMessageId;
-    this.currentMessages = (await this.loadHistory(conversationId, head)) ?? [];
+    const reusedUserMessage = selectReusedUserMessage(
+      this.options?.req?.config,
+      user,
+      userMessageId,
+      overrideUserMessageId,
+      opts,
+      this.skipSaveUserMessage,
+    );
+    this.currentMessages = (await this.loadHistory(conversationId, head, reusedUserMessage)) ?? [];
     this.conversationId = conversationId;
+    this.reusedUserMessage = reusedUserMessage;
 
     if (isEdited && !isContinued) {
       responseMessageId = opts.preallocatedResponseMessageId ?? crypto.randomUUID();
@@ -489,6 +501,7 @@ class BaseClient {
       head,
       saveOptions,
       userMessageId,
+      reusedUserMessage,
       requestConvoId,
       conversationId,
       parentMessageId,
@@ -496,13 +509,14 @@ class BaseClient {
     };
   }
 
-  createUserMessage({ messageId, parentMessageId, conversationId, text }) {
+  createUserMessage({ messageId, parentMessageId, conversationId, text, createdAt }) {
     return stampMessageTrigger(this.options?.req, {
       messageId,
       parentMessageId,
       conversationId,
       sender: 'User',
       text,
+      ...(createdAt != null && { createdAt }),
       isCreatedByUser: true,
       ...(this.options?.req?._agentEventTriggerProjection != null && {
         subagentTriggerProjection: this.options.req._agentEventTriggerProjection,
@@ -553,7 +567,14 @@ class BaseClient {
    * already in history, or (for a compaction) the branch's leaf.
    * @returns {TMessage}
    */
-  resolveStartUserMessage({ opts, message, userMessageId, parentMessageId, conversationId }) {
+  resolveStartUserMessage({
+    opts,
+    message,
+    userMessageId,
+    parentMessageId,
+    conversationId,
+    reusedUserMessage,
+  }) {
     if (opts.isCompaction) {
       return this.getCompactionAnchor(parentMessageId);
     }
@@ -565,6 +586,7 @@ class BaseClient {
       parentMessageId,
       conversationId,
       text: message,
+      createdAt: reusedUserMessage?.createdAt,
     });
   }
 
@@ -574,6 +596,7 @@ class BaseClient {
       head,
       saveOptions,
       userMessageId,
+      reusedUserMessage,
       requestConvoId,
       conversationId,
       parentMessageId,
@@ -587,6 +610,7 @@ class BaseClient {
         opts,
         message,
         userMessageId,
+        reusedUserMessage,
         parentMessageId,
         conversationId,
       }),
@@ -622,6 +646,8 @@ class BaseClient {
         isCompaction: opts.isCompaction,
       }),
     );
+
+    opts?.beforeTurnStart?.(userMessage, responseMessageId, this.currentMessages.at(-1)?.messageId);
 
     if (typeof opts?.getReqData === 'function') {
       opts.getReqData({
@@ -1008,7 +1034,7 @@ class BaseClient {
         await balanceReservations.track(balanceAdmission);
       }
 
-      completionResult = await this.sendCompletion(payload, opts);
+      completionResult = await sendTurnCompletion(this, payload, opts);
     } catch (error) {
       rejectPrivateTextAdmission(this.options.req);
       if (userMessagePersistence?.isPending()) {
@@ -1239,24 +1265,17 @@ class BaseClient {
     return responseMessage;
   }
 
-  async loadHistory(conversationId, parentMessageId = null) {
+  async loadHistory(conversationId, parentMessageId = null, reusedUserMessage) {
     logger.debug('[BaseClient] Loading history:', { conversationId, parentMessageId });
 
-    /** No message has the root sentinel as its id, so the chain walk from it is empty. */
-    if (parentMessageId === Constants.NO_PARENT) {
-      return [];
-    }
-
-    const stableContextFields = isStableContextEnabled(this.options?.req?.config)
-      ? ' +contextUpdates +contextAnchor'
-      : '';
     const messages = await loadHistoryRows({
-      getMessages: (filter, select) =>
-        db.getMessages(filter, `${select}${stableContextFields} +providerItems`),
+      getMessages: db.getMessages,
       user: this.user,
       conversationId,
       parentMessageId,
       request: this.options?.req,
+      reusedUserMessage,
+      turnContext: isStableContextEnabled(this.options?.req?.config),
     });
     /** A client that reads beyond the walk below (which stops at a checkpoint
      *  summary) receives every row of the branch here, back to its root; the rest keep nothing. */
@@ -1275,6 +1294,7 @@ class BaseClient {
       messages,
       parentMessageId,
       mapMethod,
+      reusedUserMessage,
     });
     if (this.shouldSummarize) {
       for (let i = _messages.length - 1; i >= 0; i--) {
@@ -1345,27 +1365,33 @@ class BaseClient {
     if (needsRetentionConversation(req)) {
       req.resolvedConversation = await db.getConvo(req.user.id, message.conversationId);
     }
-    const reqCtx = getConversationWriteContext(req);
-    const createdAtOnInsert =
-      message.isCreatedByUser === true ? getTurnUserMessageCreatedAt(req) : undefined;
-    const contextUpdates =
-      message.isCreatedByUser === true ? getTurnContextUpdates(req, message.messageId) : undefined;
-    const savedMessage = await savePrivateTextMessage(
-      db.saveMessage,
-      req,
-      reqCtx,
-      {
-        ...message,
-        endpoint: options.endpoint,
-        unfinished: false,
-        user,
-        ...(hasAddedConvo && { addedConvo: true }),
-      },
-      {
-        context: 'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage',
-        ...(createdAtOnInsert && { createdAtOnInsert }),
-        ...(contextUpdates && { contextUpdates }),
-      },
+    const conversationFields = this.getTurnConversationFields(
+      options,
+      message.conversationId,
+      endpointOptions,
+      'api/app/clients/BaseClient.js - saveMessageToDatabase #saveConvo',
+    );
+    const { ctx: reqCtx, message: savedMessage } = await saveTurnMessageAfterConversation(
+      db,
+      conversationFields,
+      (context) =>
+        savePrivateTextMessage(
+          db.saveMessage,
+          req,
+          context,
+          {
+            ...message,
+            endpoint: options.endpoint,
+            unfinished: false,
+            user,
+            ...(hasAddedConvo && { addedConvo: true }),
+          },
+          getTurnSaveMetadata(
+            req,
+            'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage',
+            message,
+          ),
+        ),
     );
 
     /** Only a reply that is actually in the message history may light an indicator: a write
@@ -1398,12 +1424,7 @@ class BaseClient {
     }
 
     const { conversation, initialized } = await saveTurnConversation(db, {
-      ...this.getTurnConversationFields(
-        options,
-        message.conversationId,
-        endpointOptions,
-        'api/app/clients/BaseClient.js - saveMessageToDatabase #saveConvo',
-      ),
+      ...conversationFields,
       ctx: reqCtx,
       initialized: this.fetchedConvo === true,
       savedMessageId: savedMessage?._id,
@@ -1419,25 +1440,16 @@ class BaseClient {
     if (initialized) {
       this.fetchedConvo = true;
     }
-    await this.savePendingContextAnchor(user);
+    /** The anchor this turn opened a segment with stays pending until its conversation exists. */
+    if (this.pendingContextAnchor != null) {
+      this.pendingContextAnchor = await storePendingContextAnchor({
+        pending: this.pendingContextAnchor,
+        userId: this.options?.req?.user?.id ?? user,
+        db,
+      });
+    }
 
     return { message: savedMessage, conversation };
-  }
-
-  /**
-   * Stores the context anchor this turn opened a segment with, once the conversation (or the
-   * summary message) it belongs to exists. Kept pending, and retried on the next save, while not.
-   * @param {string | null} user
-   */
-  async savePendingContextAnchor(user) {
-    const stored = await storePendingContextAnchor({
-      pending: this.pendingContextAnchor,
-      userId: this.options?.req?.user?.id ?? user,
-      db,
-    });
-    if (stored) {
-      this.pendingContextAnchor = undefined;
-    }
   }
 
   /**
@@ -1489,59 +1501,15 @@ class BaseClient {
    * @param {string} options.parentMessageId - The ID of the parent message to start the traversal from.
    * @param {Function} [options.mapMethod] - An optional function to map over the ordered messages. Applied conditionally based on mapCondition.
    * @param {(message: TMessage) => boolean} [options.mapCondition] - An optional function to determine whether mapMethod should be applied to a given message. If not provided and mapMethod is set, mapMethod applies to all messages.
+   * @param {(message: TMessage) => boolean} [options.omit] - Skip a row without cutting its ancestry.
    * @param {boolean} [options.summary=false] - If set to true, the traversal modifies messages with 'summary' and 'summaryTokenCount' properties and stops at the message with a 'summary' property.
    * @returns {TMessage[]} An array containing the messages in the order they should be displayed, starting with the most recent message with a 'summary' property if the 'summary' option is true, and ending with the message identified by 'parentMessageId'.
    */
-  static getMessagesForConversation({
-    messages,
-    parentMessageId,
-    mapMethod = null,
-    mapCondition = null,
-    summary = false,
-  }) {
-    if (!messages || messages.length === 0) {
-      return [];
-    }
-
-    const orderedMessages = [];
-    let currentMessageId = parentMessageId;
-    const visitedMessageIds = new Set();
-    const messagesById = new Map();
-    for (const msg of messages) {
-      const messageId = msg.messageId ?? msg.id;
-      if (!messagesById.has(messageId)) {
-        messagesById.set(messageId, msg);
-      }
-    }
-
-    while (currentMessageId) {
-      if (visitedMessageIds.has(currentMessageId)) {
-        break;
-      }
-      const message = messagesById.get(currentMessageId);
-
-      visitedMessageIds.add(currentMessageId);
-
-      if (!message) {
-        break;
-      }
-
-      const checkpoint = summary ? resolveCheckpointMessage(message) : null;
-      const resolved = checkpoint ?? message;
-      const shouldMap = mapMethod != null && (mapCondition != null ? mapCondition(resolved) : true);
-      const processedMessage = shouldMap ? mapMethod(resolved) : resolved;
-      orderedMessages.push(processedMessage);
-
-      if (checkpoint) {
-        break;
-      }
-
-      currentMessageId =
-        message.parentMessageId === Constants.NO_PARENT ? null : message.parentMessageId;
-    }
-
-    orderedMessages.reverse();
-    return orderedMessages;
+  static getMessagesForConversation(options) {
+    return orderHistory({
+      ...options,
+      checkpointFor: options.summary ? resolveCheckpointMessage : undefined,
+    });
   }
 
   /**
@@ -1941,14 +1909,14 @@ class BaseClient {
     const attachmentsProcessed =
       this.options.attachments && !(this.options.attachments instanceof Promise);
     if (attachmentsProcessed) {
-      /* Only files this request submits move to the current message. A tool file the
-       * turn refreshes (code environment) keeps its context in the message that carries
-       * it; moving it would rewrite the history in front of the new turn. */
-      const submittedFileIds = new Set(
-        (this.options.req?.body?.files ?? []).map((file) => file?.file_id),
+      /* A file the code environment primes again keeps its context in the message that carries
+       * it; only files this request names move to the current message. */
+      const { named } = partitionRequestAttachments(
+        this.options.attachments,
+        this.options.currentRequestAttachments,
       );
-      for (const attachment of this.options.attachments) {
-        if (attachment?.file_id && submittedFileIds.has(attachment.file_id)) {
+      for (const attachment of named) {
+        if (attachment?.file_id) {
           contextSeen.add(attachment.file_id);
         }
       }

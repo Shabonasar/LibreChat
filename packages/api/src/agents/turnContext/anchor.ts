@@ -1,8 +1,15 @@
 import type { ContextEntry, TurnContextAgent } from './registry';
+import type { PromptCacheConfig } from '../promptCache';
 import type { ContextAgent } from '../systemParts';
 import type { ToolPlan } from './tools';
+import {
+  LEDGER_PART_KEYS,
+  renderAnchorText,
+  findContextSource,
+  compareContextKeys,
+} from './registry';
 import { ContextPartKeys, contributeContext, setConversationContext } from '../systemParts';
-import { LEDGER_PART_KEYS, compareContextKeys, findContextSource } from './registry';
+import { isStableContextEnabled } from '../promptCache';
 import { applyToolPlan } from './tools';
 
 /** The fields of a history row the turn context reads. */
@@ -14,6 +21,51 @@ export interface TurnContextMessage {
   contextUpdates?: readonly ContextEntry[] | null;
   /** Anchor of the segment that starts after this message's summary. */
   contextAnchor?: readonly ContextEntry[] | null;
+}
+
+/** Reads the anchor stored on a conversation. */
+export type GetConvoContextAnchor = (
+  user: string,
+  conversationId: string,
+) => Promise<readonly ContextEntry[] | null | undefined>;
+
+/** The request fields `readConversationAnchor` reads. */
+export interface AnchorReadRequest {
+  user?: { id?: string } | null;
+  config?: PromptCacheConfig | null;
+  resolvedConversation?: { contextAnchor?: readonly ContextEntry[] | null } | null;
+}
+
+/**
+ * The anchor of the conversation's first context segment; null when none is stored or
+ * `promptCache.stableContext` is off. Uses the conversation the ingress already read.
+ */
+export async function readConversationAnchor({
+  req,
+  conversationId,
+  db,
+}: {
+  req: AnchorReadRequest;
+  conversationId?: string;
+  db: { getConvoContextAnchor?: GetConvoContextAnchor };
+}): Promise<readonly ContextEntry[] | null> {
+  if (!isStableContextEnabled(req.config)) {
+    return null;
+  }
+  const resolved = req.resolvedConversation;
+  if (resolved === null) {
+    return null;
+  }
+  /** Other ingress steps (the subagent thread guard, project context) may have read the
+   *  conversation without the private anchor field; an absent key means "not loaded". */
+  if (resolved !== undefined && 'contextAnchor' in resolved) {
+    return resolved.contextAnchor ?? null;
+  }
+  const userId = req.user?.id;
+  if (!userId || !conversationId || typeof db.getConvoContextAnchor !== 'function') {
+    return null;
+  }
+  return (await db.getConvoContextAnchor(userId, conversationId)) ?? null;
 }
 
 const isStateKey = (key: string) => findContextSource(key)?.kind === 'state';
@@ -56,6 +108,42 @@ export function readEntries(entries: readonly ContextEntry[] | null | undefined)
   );
 }
 
+/** The system prompt text of a segment's anchor. */
+export interface RenderedAnchor {
+  block: string;
+  /** Text of the anchored memory; empty when the segment has none or it is withheld. */
+  memoryBlock: string;
+  /** The anchored memory, for content inspection. */
+  memoryTexts: string[];
+}
+
+/** Renders an anchor for the system prompt, leaving out the withheld keys. */
+export function renderAnchor(
+  anchor: readonly ContextEntry[],
+  withheld: ReadonlySet<string>,
+  agent: TurnContextAgent,
+): RenderedAnchor {
+  const blocks: string[] = [];
+  let memory: string | undefined;
+  for (const { key, value } of anchor) {
+    if (value == null || withheld.has(key)) {
+      continue;
+    }
+    if (key === ContextPartKeys.memory) {
+      memory = value;
+    }
+    const text = renderAnchorText(key, value, agent);
+    if (text !== '') {
+      blocks.push(text);
+    }
+  }
+  return {
+    block: blocks.join('\n\n'),
+    memoryBlock: memory != null ? renderAnchorText(ContextPartKeys.memory, memory, agent) : '',
+    memoryTexts: memory != null ? [memory] : [],
+  };
+}
+
 /**
  * Renders the agent's system prompt from the segment's anchor instead of the
  * live parts, so it stays byte-identical until the next compaction; the live
@@ -81,19 +169,6 @@ export function applyTurnContext(
 }
 
 /**
- * The agents whose run reads the conversation, so the sent message carries the retrieved
- * context for them; isolated subagents still take it in their system prompt. Empty without a
- * turn context.
- */
-export function getConversationAgents<T extends object>(
-  plan: unknown,
-  primary: T,
-  others: Iterable<T> = [],
-): Set<T> {
-  return new Set(plan != null ? [primary, ...others] : []);
-}
-
-/**
  * Gives an agent that reads the conversation without being the primary one (a handoff target) the
  * segment's anchored memory in its conversation block, where it stays byte-identical until the
  * next compaction. The memory changes announced on the history messages reach it as they reach
@@ -103,23 +178,4 @@ export function getConversationAgents<T extends object>(
  */
 export function applyTurnMemoryToAgent(agent: ContextAgent, plan: { memoryBlock: string }): void {
   contributeContext(agent, ContextPartKeys.conversation, plan.memoryBlock);
-}
-
-/**
- * Renders the primary agent from the plan and records the memory and retrieved texts the
- * request now carries, for the content inspection of the model-bound context.
- */
-export function applyTurnContextToRuntime(
-  agent: TurnContextAgent,
-  plan: {
-    block: string;
-    tools?: ToolPlan;
-    memoryTexts: readonly string[];
-    ragTexts: readonly string[];
-  },
-  sinks: { memories?: Set<string>; files?: Set<string> } = {},
-): void {
-  applyTurnContext(agent, plan);
-  plan.memoryTexts.forEach((text) => sinks.memories?.add(text));
-  plan.ragTexts.forEach((text) => sinks.files?.add(text));
 }

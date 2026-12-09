@@ -14,25 +14,33 @@ const {
   getGenerationElapsedMs,
   isTemporaryGeneration,
   getJoblessStatus,
-  deleteAgentCheckpoint,
-  captureAgentCheckpointGeneration,
   createMessageFilterPii,
   createPrivateTextIngress,
   isPrivateTextChatSubmission,
   isPreDenialTextSubmission,
   isAgentTriggerRequest,
   exemptAgentTriggerFromIpLimiter,
+  applyDiscordAskMemoryPolicy,
   captureScheduleFireContext,
+  authenticateFixedDispatch,
   exemptTriggerFromUserLimiter,
   detectGenerationRetry,
   isConfirmedGenerationRetry,
   generationRetryProbeLimiter,
   generationRetryLimiter,
   startSseKeepalive,
+  rejectPrivateScheduleStream,
+  rejectFixedStreamReference,
+  rejectBatchedAssistantSteer,
   omitProviderItemsFromEvent,
-  stripProviderItems,
+  toClientResumeState,
 } = require('@librechat/api');
-const { createSseStreamTelemetry } = require('@librechat/api/telemetry');
+const {
+  bindProtectedTelemetry,
+  createSseStreamTelemetry,
+  protectChatReplayTelemetry,
+  protectChatTelemetry,
+} = require('@librechat/api/telemetry');
 const { logger } = require('@librechat/data-schemas');
 const {
   uaParser,
@@ -59,19 +67,8 @@ const {
   getServerGenerationProtocol,
   negotiateExistingGenerationProtocol,
 } = require('~/server/controllers/agents/protocol');
-const {
-  getFiles,
-  getMessages,
-  saveMessage,
-  saveConvo,
-  getPersistedPrivateTextId,
-  getPrivateMessageTexts,
-} = require('~/models');
-const {
-  recordScheduleOutcome,
-  beginScheduledStop,
-  acknowledgeScheduledStopPersistence,
-} = require('~/server/services/Schedules');
+const { getFiles } = require('~/models');
+const stop = require('~/server/services/Agents/stop');
 const responses = require('./responses');
 const {
   reviewBackgroundResponse,
@@ -84,6 +81,7 @@ const skills = require('./skills');
 const openai = require('./openai');
 const { v1 } = require('./v1');
 const chat = require('./chat');
+const fixedStream = require('./fixedStream');
 
 const { LIMIT_MESSAGE_IP, LIMIT_MESSAGE_USER } = process.env ?? {};
 
@@ -149,14 +147,17 @@ router.use('/v1/conversations', conversations);
  */
 router.use('/v1', openai);
 
+router.use('/chat', protectChatReplayTelemetry);
 router.use(requireJwtAuth);
 // Capture the short-lived trigger identity immediately after authentication. Downstream
 // middleware reads this stable decision instead of re-verifying an expired token.
 router.use((req, _res, next) => {
   req._isAgentTrigger = isAgentTriggerRequest(req);
+  applyDiscordAskMemoryPolicy(req);
   captureScheduleFireContext(req);
   next();
 });
+router.post('/chat/fixed/dispatch', authenticateFixedDispatch);
 // Denials may persist submitted text on chat control routes too. Load policy before
 // any such denial; transformation remains limited to fresh interactive turns.
 const privateTextIngress = createPrivateTextIngress({
@@ -164,10 +165,11 @@ const privateTextIngress = createPrivateTextIngress({
   getLegacyPii: (req) => req.config?.messageFilter?.pii,
   getKey: () => process.env.CREDS_KEY ?? '',
 });
-const chatConfigMiddleware = strictConfigMiddleware;
+const chatConfigMiddleware = protectChatTelemetry(strictConfigMiddleware);
 router.use(
   '/chat',
-  unless((req) => !isPreDenialTextSubmission(req), strictConfigMiddleware),
+  rejectPrivateScheduleStream,
+  unless((req) => !isPreDenialTextSubmission(req), chatConfigMiddleware),
   unless((req) => !isPrivateTextChatSubmission(req), privateTextIngress),
 );
 router.use(checkBan);
@@ -195,6 +197,9 @@ router.post(
  * These are GET requests and don't need message body validation or rate limiting
  */
 
+router.get('/chat/fixed/stream/:conversationId', rejectPrivateScheduleStream, fixedStream);
+router.use('/chat/stream', rejectFixedStreamReference);
+
 /**
  * @route GET /chat/stream/:streamId
  * @desc Subscribe to an ongoing generation job's SSE stream with replay support
@@ -202,7 +207,7 @@ router.post(
  * @description Sends sync event with resume state, replays missed chunks, then streams live
  * @query resume=true - Indicates this is a reconnection (sends sync event)
  */
-router.get('/chat/stream/:streamId', async (req, res) => {
+router.get('/chat/stream/:streamId', rejectPrivateScheduleStream, async (req, res) => {
   const { streamId } = req.params;
   const isResume = req.query.resume === 'true';
   const requestProtocolVersion = negotiateRequestGenerationProtocol(req);
@@ -225,11 +230,14 @@ router.get('/chat/stream/:streamId', async (req, res) => {
   }
   let result;
   const attachmentAbortController = new AbortController();
-  req.on('close', () => {
-    logger.debug(`[AgentStream] Client disconnected from ${streamId}`);
-    attachmentAbortController.abort();
-    result?.unsubscribe();
-  });
+  req.on(
+    'close',
+    bindProtectedTelemetry(() => {
+      logger.debug(`[AgentStream] Client disconnected from ${streamId}`);
+      attachmentAbortController.abort();
+      result?.unsubscribe();
+    }),
+  );
 
   const job = await GenerationJobManager.getJob(streamId);
   if (attachmentAbortController.signal.aborted) {
@@ -485,7 +493,7 @@ router.get('/chat/active', async (req, res) => {
  * @access Private
  * @returns { active, streamId, status, aggregatedContent, createdAt, resumeState }
  */
-router.get('/chat/status/:conversationId', chatConfigMiddleware, async (req, res) => {
+const chatStatus = async (req, res) => {
   const { conversationId } = req.params;
   const requestProtocolVersion = negotiateRequestGenerationProtocol(req);
 
@@ -584,7 +592,7 @@ router.get('/chat/status/:conversationId', chatConfigMiddleware, async (req, res
     }
   }
 
-  const aggregatedContent = stripProviderItems(resumeState?.aggregatedContent ?? []);
+  const clientResumeState = toClientResumeState(resumeState);
   res.json({
     active: isActive,
     terminalOutcome: GenerationJobManager.getJobTerminalOutcome(job),
@@ -592,11 +600,11 @@ router.get('/chat/status/:conversationId', chatConfigMiddleware, async (req, res
     ...(unrecoveredSteers && { unrecoveredSteers }),
     streamId: conversationId,
     status: job.status,
-    aggregatedContent,
+    aggregatedContent: clientResumeState?.aggregatedContent ?? [],
     createdAt: job.createdAt,
     elapsedMs: getGenerationElapsedMs(job),
     isTemporary: isTemporaryGeneration(req, job.metadata),
-    resumeState: resumeState && { ...resumeState, aggregatedContent },
+    resumeState: clientResumeState,
     // Surface the live pending approval so a client rebuilding from /chat/status
     // (reload / cross-replica) has the action id + payload to render and submit
     // the prompt, not just the knowledge that the stream is paused. Client-safe
@@ -606,7 +614,13 @@ router.get('/chat/status/:conversationId', chatConfigMiddleware, async (req, res
         ? toClientPendingAction(pendingAction)
         : undefined,
   });
-});
+};
+router.get(
+  '/chat/status/:conversationId',
+  rejectPrivateScheduleStream,
+  chatConfigMiddleware,
+  chatStatus,
+);
 
 /**
  * @route POST /chat/abort
@@ -616,6 +630,7 @@ router.get('/chat/status/:conversationId', chatConfigMiddleware, async (req, res
  */
 router.post(
   '/chat/abort',
+  rejectFixedStreamReference,
   createBackgroundChildAbortGuard({
     getJob: (streamId) => GenerationJobManager.getJob(streamId),
   }),
@@ -736,20 +751,7 @@ router.post('/chat/abort', chatConfigMiddleware, async (req, res, next) => {
           interfaceConfig: req.config?.interfaceConfig,
           isTemporary: req.body?.isTemporary,
         },
-        {
-          jobs: GenerationJobManager,
-          messages: { getMessages, saveMessage, getPersistedPrivateTextId, getPrivateMessageTexts },
-          saveConvo,
-          checkpoints: {
-            capture: captureAgentCheckpointGeneration,
-            remove: deleteAgentCheckpoint,
-          },
-          schedules: {
-            beginScheduledStop,
-            acknowledgeScheduledStopPersistence,
-            recordScheduleOutcome,
-          },
-        },
+        { ...stop, jobs: GenerationJobManager },
       );
       const { status, body, retryAfter } = toStopResponse(stopped, {
         streamId: jobStreamId,
@@ -803,6 +805,7 @@ if (isEnabled(LIMIT_MESSAGE_USER)) {
 router.post(
   '/chat/compact',
   chatConfigMiddleware,
+  rejectBatchedAssistantSteer,
   requireTermsAcceptance,
   ...steerLimiters,
   (req, res) =>
@@ -817,6 +820,7 @@ router.post(
 router.post(
   '/chat/steer',
   chatConfigMiddleware,
+  rejectBatchedAssistantSteer,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -838,6 +842,7 @@ router.post(
 router.post(
   '/chat/steer/deliver',
   chatConfigMiddleware,
+  rejectBatchedAssistantSteer,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -871,6 +876,7 @@ router.post(
 router.post(
   '/chat/steer/arm',
   chatConfigMiddleware,
+  rejectBatchedAssistantSteer,
   ...steerLimiters,
   SteerController.SteerArmController,
 );

@@ -5,6 +5,7 @@ import {
   contributeContext,
   assembleSystemPrompt,
   sdkCachesConversationBlock,
+  normalizeAdditionalInstructions,
 } from './systemParts';
 
 describe('contributeContext', () => {
@@ -18,10 +19,26 @@ describe('contributeContext', () => {
   });
 });
 
+describe('normalizeAdditionalInstructions', () => {
+  it('trims the init block before the request parts only where upstream trimmed the tail', () => {
+    /** Responses and OpenAI-compatible runs joined the untrimmed tail with the run context. */
+    const responses: ContextAgent = {};
+    contributeContext(responses, ContextPartKeys.temporal, 'Today\n');
+    contributeContext(responses, ContextPartKeys.memory, 'Memory');
+    expect(responses.additional_instructions).toBe('Today\n\n\nMemory');
+
+    const chat: ContextAgent = {};
+    contributeContext(chat, ContextPartKeys.temporal, 'Today\n');
+    normalizeAdditionalInstructions(chat);
+    contributeContext(chat, ContextPartKeys.memory, 'Memory');
+    expect(chat.additional_instructions).toBe('Today\n\nMemory');
+  });
+});
+
 describe('assembleSystemPrompt', () => {
   const stableContext = true;
 
-  it('puts tool instructions before the agent instructions and runtime context after the tail with stableContext', () => {
+  it('puts tool instructions before the agent instructions, the dated runtime context in the conversation block and the rest after the tail with stableContext', () => {
     expect(
       assembleSystemPrompt(
         {
@@ -34,7 +51,8 @@ describe('assembleSystemPrompt', () => {
       ),
     ).toEqual({
       instructions: 'Search instructions\nBase',
-      additional_instructions: 'Artifacts\nStarted at\nFiles',
+      conversation_instructions: 'Started at',
+      additional_instructions: 'Artifacts\nFiles',
     });
   });
 
@@ -53,7 +71,7 @@ describe('assembleSystemPrompt', () => {
       additional_instructions: 'Retrieved\n\n\nMemory\n\nQueued',
     });
     expect(assembleSystemPrompt(agent, { stableContext }).additional_instructions).toBe(
-      'Artifacts\n\nRetrieved\n\n\nMemory\n\nFiles\nStarted at\nQueued',
+      'Artifacts\n\nRetrieved\n\n\nMemory\n\nFiles\nQueued',
     );
   });
 

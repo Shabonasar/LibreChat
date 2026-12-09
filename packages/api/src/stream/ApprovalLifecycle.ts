@@ -11,18 +11,23 @@ import type {
   SteerQueueItem,
 } from '~/stream/interfaces/IJobStore';
 import type { ActivityPhaseSnapshot } from '~/agents/activityPhases/runtime';
+import type { TurnContextPin } from '~/agents/turnContext/pin';
 import type { AuthoredSkillBinding } from '~/agents/authored';
 import {
   JobStatusTransitionDeadlineError,
   isPendingActionExpired,
   isPendingActionStale,
+  APPROVAL_EXPIRED_ERROR,
   PAUSE_PERSISTENCE_TIMEOUT_ERROR,
   PAUSE_PERSISTENCE_TIMEOUT_MS,
 } from '~/stream/interfaces/IJobStore';
+import { generationWriteEpoch } from './internal/providerLease';
 
 export interface ApprovalLifecycleCallbacks {
+  revokePausedWrites?: (job: SerializableJobData, epoch: number) => Promise<boolean>;
+  hasProviderDrain?: (streamId: string, createdAt: number, provider: string) => Promise<boolean>;
   onPaused?: (streamId: string, createdAt: number) => void;
-  onResumed?: (streamId: string, createdAt: number) => void;
+  onResumed?: (streamId: string, createdAt: number, fenced?: boolean) => void | Promise<void>;
   onExpired?: (streamId: string, createdAt: number) => void;
   onPausePersistenceFailed?: (
     streamId: string,
@@ -39,6 +44,8 @@ export interface ApprovalPauseOptions {
   invokedSkills?: string[];
   activityPhaseSnapshot?: ActivityPhaseSnapshot;
   compactionSemanticIndex?: ICompactionSemanticIndexProjection;
+  /** The turn's context anchor; the resumed run renders its system prompt from it. */
+  turnContextPin?: TurnContextPin;
   /** Calibration and fading state at the pause; seeds the resumed run's pruner. */
   contextMeta?: IAgentEventActorContextMeta;
   /** Generation identity observed by the interrupted run. */
@@ -169,6 +176,7 @@ export class ApprovalLifecycle {
             : {}),
           ...(activityPhaseSnapshot != null ? { activityPhaseSnapshot } : {}),
           ...(compactionSemanticIndex != null ? { compactionSemanticIndex } : {}),
+          ...(options.turnContextPin != null ? { turnContextPin: options.turnContextPin } : {}),
           ...(contextMeta != null ? { contextMeta } : {}),
           ...(options.agentEventSuspension != null
             ? { agentEventSuspension: options.agentEventSuspension }
@@ -227,6 +235,7 @@ export class ApprovalLifecycle {
     expectedActionId: string,
     expectedCreatedAt?: number,
     expectedProviderExecutionId?: string,
+    handoffReceiptId?: string,
   ): Promise<boolean> {
     if (expectedProviderExecutionId != null && this.store.providerGuardedStatusTransitions !== true)
       throw new Error('Provider-guarded approval transitions are unavailable');
@@ -236,6 +245,7 @@ export class ApprovalLifecycle {
       patch: {
         pendingActionId: expectedActionId,
         terminalPersistencePending: false,
+        ...(handoffReceiptId != null && { handoffReceiptId }),
       },
       clear: ['terminalPersistenceStartedAt'],
       expectActionId: pausePersistenceActionId(expectedActionId),
@@ -408,6 +418,21 @@ export class ApprovalLifecycle {
     ) {
       return false;
     }
+    // Do not replace the paused segment until its fixed conversation writers have closed.
+    if (
+      job.fixedScheduleToken &&
+      (this.store.providerGuardedStatusTransitions !== true ||
+        job.providerDrained !== true ||
+        !job.providerExecutionId ||
+        !resumePatch?.providerExecutionId ||
+        resumePatch.providerExecutionId === job.providerExecutionId ||
+        !(await this.callbacks.hasProviderDrain?.(
+          streamId,
+          job.createdAt,
+          job.providerExecutionId,
+        )))
+    )
+      return false;
     if (!job.pendingAction) {
       // The prompt was lost (e.g. a malformed record dropped on deserialize).
       // It can't be reviewed, so finalize the job instead of driving a resumed
@@ -427,6 +452,29 @@ export class ApprovalLifecycle {
      * into its execution-bound marker (see `steerQuotesExecutionId`). A
      * legacy resumer never reaches this code — its execution rewrite alone
      * invalidates the previous owner's marker. */
+    let epoch: number | undefined;
+    if (job.providerWritesFenced) {
+      if (expectedActionId != null && job.pendingAction.actionId !== expectedActionId) return false;
+      if (
+        !job.providerExecutionId ||
+        !resumePatch?.providerExecutionId ||
+        resumePatch.providerExecutionId === job.providerExecutionId
+      )
+        return false;
+      epoch = (job.providerWriteEpoch ?? generationWriteEpoch(job.createdAt)) + 1;
+      if (!Number.isSafeInteger(epoch) || epoch >= generationWriteEpoch(job.createdAt + 1))
+        return false;
+      if (
+        job.providerDrained !== true &&
+        !(await this.store.revokeExpiredPausedLease?.(
+          streamId,
+          job.createdAt,
+          job.providerExecutionId,
+        ))
+      )
+        return false;
+      if (!(await this.callbacks.revokePausedWrites?.(job, epoch))) return false;
+    }
     const { steerQuotesCapable, ...ownerPatch } = resumePatch ?? {};
     const boundPatch = {
       ...ownerPatch,
@@ -458,13 +506,21 @@ export class ApprovalLifecycle {
       /** Ownership can move across replicas on resume. Owner-specific fields
        *  must change in this SAME CAS: once status is `running`, steering
        *  routes are live and may atomically inspect them. */
-      patch: { lastActiveAt: Date.now(), ...boundPatch },
+      patch: {
+        lastActiveAt: Date.now(),
+        ...boundPatch,
+        ...(epoch != null && { providerWriteEpoch: epoch }),
+      },
       expectActionId: expectedActionId,
       expectCreatedAt: job.createdAt,
-      expectProviderExecutionId: expectedProviderExecutionId,
+      expectProviderExecutionId:
+        job.fixedScheduleToken || job.providerWritesFenced
+          ? job.providerExecutionId
+          : expectedProviderExecutionId,
     });
     if (resumed) {
-      this.callbacks.onResumed?.(streamId, job.createdAt);
+      const scope: [fenced?: true] = epoch == null ? [] : [true];
+      await this.callbacks.onResumed?.(streamId, job.createdAt, ...scope);
     }
     return resumed;
   }
@@ -505,7 +561,7 @@ export class ApprovalLifecycle {
     }
     const createdAt = job.createdAt;
     const completedAt = Date.now();
-    const error = 'Approval expired before a decision was made';
+    const error = APPROVAL_EXPIRED_ERROR;
     const expiredJob: SerializableJobData = {
       ...job,
       status: 'aborted',
@@ -529,8 +585,10 @@ export class ApprovalLifecycle {
         completedAt,
         ...(options?.markHostActionPending === true && { terminalHostActionPending: true }),
       },
-      expectActionId: expectedActionId,
+      expectActionId:
+        expectedActionId ?? (job.fixedScheduleToken ? job.pendingActionId : undefined),
       expectCreatedAt: createdAt,
+      ...(job.fixedScheduleToken && { expectProviderExecutionId: job.providerExecutionId }),
     });
     if (ok) {
       this.callbacks.onExpired?.(streamId, createdAt);
